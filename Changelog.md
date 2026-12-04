@@ -3,6 +3,16 @@ _____________________
 ### Newly added features will be updated here. I have added the old versions to the best of my ability.
 
 ------------------------------------------------------------------
+##### Version: 2.0.2
+    - Added automatic Dell Command Update, Lenovo Vantage, and HP Support Assistant installation to Full and Minimal setup. Detects the PC manufacturer and prepares the applicable dependencies.
+    - Added WinGet bootstrap for fresh PCs and corrected upgrade failure reporting when an older package is installed.
+    - Verified the Fast Startup DWORD after writing it and reported Group Policy overrides in the GUI and action summary.
+    - Corrected Radeon graphics package selection and handled hybrid Radeon/GeForce systems.
+    - Preserved binary and multi-string registry backup values, restricted special restores to their original actions, and returned the elevated installer exit code to the caller.
+    - Restored automatic DNS without pinning a previous DHCP lease. New backups identify network adapters by GUID across interface renumbering. Unreadable settings are excluded from partial backups.
+    - Extracted nested manufacturer and driver CABs noninteractively.
+
+------------------------------------------------------------------
 ##### Version: 2.0.1
     - Skipped the legacy News and Interests policy on unsupported Windows builds and editions.
     - Applied the network adapter power-off setting only to physical adapters that expose it, so unsupported Wi-Fi adapters no longer abort the action.

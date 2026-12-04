@@ -8,7 +8,7 @@ _______________
 _______________
 ## How do I run this?
 
-### Version 2.0.1
+### Version 2.0.2
 
 - Double-click `New Computer Install.exe` to run the complete original workflow.
 - Double-click `New Computer Install GUI.bat` to download the current GitHub release and launch its selectable GUI (dark mode by default; light mode is available in the header).
@@ -18,7 +18,7 @@ _______________
 - Choose a preset with `-Preset Full`, `-Preset Minimal`, or use `-Preset Custom -Actions ...`. Full remains the default; repairs and report export are opt-in.
 - List every CLI action ID and description with `.\New Computer Install.exe -ListActions`.
 - Rename directly from CLI with `.\New Computer Install.exe -Actions RenameComputer -ComputerName "OFFICE-PC"`.
-- For CLI customization, copy `Run Options.example.json`, edit it, then add `-SettingsFile ".\My Run Options.json"`.
+- For optional CLI overrides, create a JSON file containing just the settings you want to change. For example, save `{ "PowerPlan": "Balanced" }` as `My Run Options.json` and pass `-SettingsFile ".\My Run Options.json"`. All omitted settings use their built-in defaults.
 - Double-click `Build New Computer Install.bat` to rebuild the EXE. The build script installs the `ps2exe` build module for the current user when needed.
 
 The build batch shows source validation, build-module setup, and compilation stages. Its generated EXE contains a `requireAdministrator` manifest, so Windows requests elevation when the EXE launches. The generated EXE is ignored by Git and GitHub Desktop; publish it separately as a release asset when needed.
@@ -34,13 +34,25 @@ It's easy! Either download the .ps1 file, right click, and run with powershell (
 
 The program requests administrator access only when it is ready to apply changes. Console output is also saved to a timestamped log in `C:\Windows\Temp`.
 
-The header shows **Ko-fi**, **Donate**, and **v2.0.1 by Hor318**. The GUI and compiled EXE use the included project icon.
+The header shows **Ko-fi**, **Donate**, and **v2.0.2 by Hor318**. The GUI and compiled EXE use the included project icon.
 
 The included build batch compiles the PowerShell script as a console-capable EXE so full-run and selected-run output remains visible.
 
 The installer suppresses repeated PowerShell and Chocolatey download progress while keeping milestones and failures in the log. It prepares PackageManagement, PowerShellGet, NuGet, and PSWindowsUpdate automatically. Running Windows Updates by itself also checks and repairs PSWindowsUpdate as needed. On a PC where Windows PowerShell defaults to Restricted, the installer uses RemoteSigned for its own process while loading modules. Group Policy takes precedence.
 
 Each selected action reports its own failures and the installer continues with the remaining actions. Driver searches use the Windows Update source configured on the PC. A reversible action is skipped if its settings could not be backed up. For example, a DISM default-association export failure skips Default Apps while the other backed-up settings can still be applied. An incomplete action run exits with code `1` after printing the summary and writing the session log.
+
+**Install manufacturer support software** runs during the software phase of both Full and Minimal setup. It reads the system manufacturer reported by Windows, independently of editable OEM branding. No parameters are required. Other manufacturers are skipped. The same action is available in the GUI or individually as `-Actions OemSoftware`.
+
+| Hardware | Automatic install |
+| --- | --- |
+| Dell | Dell Command Update and its .NET Desktop Runtime. Setup recognizes an installed Universal edition. Windows on ARM uses Dell’s signed native 5.7.1 installer and both required runtime architectures. Dell determines model eligibility. |
+| Lenovo | Lenovo Vantage from Microsoft Store, or the Commercial edition when already installed. Setup prepares missing System Interface Foundation on Intel/AMD Windows, discovers the matching Vantage Service from Lenovo’s catalog, and verifies the service starts. Store deployment uses the account running setup. |
+| HP / Hewlett-Packard | HP Support Assistant and its Visual C++ library dependency. HP does not offer Support Assistant for Windows on ARM. |
+
+The action requires internet access to the applicable package sources. Package or policy failures appear in the action summary and the remaining setup continues. Installing a manufacturer utility does not trigger a BIOS or firmware update.
+
+**Disable Fast Startup** backs up the local setting, writes `HiberbootEnabled` as DWORD zero, and reads it back. The GUI and log report a conflict when Group Policy requires Fast Startup. Hibernation remains available if it was enabled.
 
 The News and Interests policy applies to supported Windows 10 editions. On desktop PCs, **Keep network adapters powered** only changes physical adapters that expose the power-off setting.
 

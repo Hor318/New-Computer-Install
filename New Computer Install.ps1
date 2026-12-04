@@ -1,8 +1,8 @@
 ﻿<#===============================================================================================================================
-|Version: 2.0.1                                                                                                                |
+|Version: 2.0.2                                                                                                                |
 |By Aaron Horan                                                                                                                  |
 |Created 04.14.2020                                                                                                              |
-|Update 11.19.2026                                                                                                               |
+|Update 12.04.2026                                                                                                               |
 ================================================================================================================================#>
 
 #Requires -Version 5.0
@@ -25,7 +25,7 @@ Param (
 )
 
 $script:AppName = "Aar318's New Computer Install"
-$script:AppVersion = '2.0.1'
+$script:AppVersion = '2.0.2'
 $script:KoFiUrl = 'https://ko-fi.com/M4M81VBQPJ'
 $script:DonateUrl = 'https://streamelements.com/hor318/tip'
 $script:BackupRoot = Join-Path $env:TEMP 'New Computer Install\Backups'
@@ -295,18 +295,8 @@ Function PreRequisites {
     $failed = [Collections.Generic.List[string]]::new()
     Try {
         If ($Items -contains 'WinGet') {
-            If (!(Get-Command winget.exe -ErrorAction SilentlyContinue)) {
-                $desktopInstaller = Get-AppxPackage -AllUsers -Name Microsoft.DesktopAppInstaller -ErrorAction SilentlyContinue | Sort-Object Version -Descending | Select-Object -First 1
-                If ($desktopInstaller -and (Test-Path -LiteralPath (Join-Path $desktopInstaller.InstallLocation 'AppxManifest.xml'))) {
-                    Write-Host "[$(timeStamp)] Re-registering the installed App Installer package.." -ForegroundColor Cyan
-                    Add-AppxPackage -DisableDevelopmentMode -Register (Join-Path $desktopInstaller.InstallLocation 'AppxManifest.xml') -ErrorAction Stop
-                }
-            }
-            If (Get-Command winget.exe -ErrorAction SilentlyContinue) {
-                Write-Host "[$(timeStamp)] WinGet version: $(& winget.exe --version)" -ForegroundColor Gray
-            } Else {
-                Write-Warning "[$(timeStamp)] WinGet is unavailable. Software installs will use Chocolatey when possible. Install or update 'App Installer' from Microsoft Store to restore WinGet."
-            }
+            Initialize-WinGet
+            Write-Host "[$(timeStamp)] WinGet version: $(& winget.exe --version)" -ForegroundColor Gray
         }
     } Catch {
         $failed.Add('WinGet')
@@ -610,6 +600,150 @@ Function Set-PowerPlan {
 
 <# =================================================================================================================================
 Install common software with WinGet first and Chocolatey as a fallback. #>
+Function Initialize-WinGet {
+    If (Get-Command winget.exe -ErrorAction SilentlyContinue) { Return }
+    $app = Get-AppxPackage -AllUsers -Name Microsoft.DesktopAppInstaller -ErrorAction SilentlyContinue | Sort-Object Version -Descending | Select-Object -First 1
+    If ($app.InstallLocation) {
+        Try { Add-AppxPackage -DisableDevelopmentMode -Register (Join-Path $app.InstallLocation 'AppxManifest.xml') -ErrorAction Stop }
+        Catch { Write-Warning "[$(timeStamp)] App Installer registration failed. Trying Microsoft's WinGet repair." }
+    }
+    If (Get-Command winget.exe -ErrorAction SilentlyContinue) { Return }
+    Initialize-PowerShellGallery
+    If (!(Get-Module -ListAvailable -Name Microsoft.WinGet.Client)) {
+        Install-Module Microsoft.WinGet.Client -Repository PSGallery -Scope AllUsers -Force -Confirm:$false -ErrorAction Stop
+    }
+    Import-Module Microsoft.WinGet.Client -ErrorAction Stop
+    Repair-WinGetPackageManager -Latest -ErrorAction Stop | Out-Host
+    If (!(Get-Command winget.exe -ErrorAction SilentlyContinue)) { Throw 'WinGet is still unavailable after repairing Microsoft App Installer.' }
+}
+
+Function Invoke-WinGetInstall {
+    Param ([string]$Id,[string]$Source = 'winget',[string]$Architecture,[switch]$Force)
+    $flags = @('install','--id',$Id,'--exact','--source',$Source,'--silent','--accept-package-agreements','--accept-source-agreements','--disable-interactivity')
+    If ($Architecture) { $flags += @('--architecture',$Architecture) }
+    If ($Force) { $flags += '--force' }
+    Write-Host "[$(timeStamp)] Installing or updating [$Id] from [$Source]." -ForegroundColor Cyan
+    $code = & {
+        $ErrorActionPreference = 'Continue'
+        & winget.exe @flags 2>&1 | Out-Null
+        $LASTEXITCODE
+    }
+    Switch ($code) {
+        { $_ -in @(0,0x8A15002B,0x8A15004F,0x8A150061,0x8A15010D) } { Return }
+        { $_ -in @(3010,0x8A150109) } { Write-Host "[$(timeStamp)] [$Id] needs a restart to finish."; Return }
+        Default { Throw ('WinGet [{0}] returned 0x{1:X8}.' -f $Id,[int]$code) }
+    }
+}
+
+Function Save-OemInstaller {
+    Param ([uri]$Uri,[string]$Path,[string]$Publisher,[string]$Sha256)
+    Invoke-WebRequest -Uri $Uri -OutFile $Path -UseBasicParsing -MaximumRedirection 0 -TimeoutSec 300 -ErrorAction Stop
+    If ($Sha256 -and (Get-FileHash -LiteralPath $Path -Algorithm SHA256 -ErrorAction Stop).Hash -ne $Sha256) { Throw "Checksum mismatch for [$($Uri.Segments[-1])]." }
+    $signature = Get-AuthenticodeSignature -LiteralPath $Path -ErrorAction Stop
+    If ($signature.Status -ne 'Valid' -or $signature.SignerCertificate.GetNameInfo('SimpleName',$false) -notin @($Publisher -split '\|')) {
+        Throw "Expected a valid [$Publisher] signature on [$($Uri.Segments[-1])]."
+    }
+}
+
+Function Install-LenovoServices {
+    Param ([ValidateSet('Commercial','Consumer')][string]$VantageEdition,[string]$Architecture,[string]$Folder)
+    $serviceRoot = 'https://filedownload.csw.lenovo.com/enm/vantage30'
+    If ($Architecture -in @('AMD64','x86') -and !(Get-Service ImControllerService -ErrorAction SilentlyContinue)) {
+        $bits = If ($Architecture -eq 'AMD64') { 64 } Else { 32 }
+        $path = Join-Path $Folder 'Foundation.exe'
+        Write-Host "[$(timeStamp)] Installing Lenovo System Interface Foundation."
+        Save-OemInstaller "https://filedownload.lenovo.com/enm/sift/core/System-Interface-Foundation-Update-$bits.exe" $path 'Lenovo|Lenovo Group Limited|Lenovo (United States) Inc.'
+        $process = Start-Process -FilePath $path -ArgumentList '/VERYSILENT /SUPPRESSMSGBOXES /NORESTART' -Wait -PassThru -ErrorAction Stop
+        If ($process.ExitCode -notin @(0,3010) -or !(Get-Service ImControllerService -ErrorAction SilentlyContinue)) { Throw "Lenovo System Interface Foundation did not register its service (exit $($process.ExitCode))." }
+    }
+    If (!(Get-Service LenovoVantageService -ErrorAction SilentlyContinue)) {
+        Write-Host "[$(timeStamp)] Installing the Lenovo Vantage Service for [$VantageEdition]."
+        $response = Invoke-WebRequest "$serviceRoot/service/ConfigService/stable/x86.xml" -UseBasicParsing -MaximumRedirection 0 -TimeoutSec 60 -ErrorAction Stop
+        $xml = [xml]::new()
+        $xml.XmlResolver = $null
+        $stream = $response.RawContentStream
+        Try { $stream.Position = 0; $xml.Load($stream) }
+        Finally { $stream.Dispose() }
+        # Lenovo's base subscription has no rollout filter. The shared service CAB carries native components for each platform.
+        $service = $xml.SelectSingleNode("//Subscription[@associatedApp='$VantageEdition']/Services/Service[@name='Lenovo Vantage Service' and not(Filter)]")
+        If ($service.version -notmatch '^\d+\.\d+\.\d+\.\d+$' -or $service.file -ne "VantageService.$($service.version).ms.cab" -or $service.hash -notmatch '^[a-f0-9]{64}$') { Throw 'Lenovo did not publish a valid base Vantage Service package for this edition.' }
+        $cab = Join-Path $Folder 'Service.cab'
+        Save-OemInstaller "$serviceRoot/packages/svc/$($service.file)" $cab 'Lenovo|Lenovo Group Limited' $service.hash
+        $programs = [Environment]::GetFolderPath('ProgramFilesX86')
+        If (!$programs) { $programs = [Environment]::GetFolderPath('ProgramFiles') }
+        $destination = Join-Path $programs "Lenovo\VantageService\$($service.version)"
+        $null = New-Item -ItemType Directory -Path $destination -Force -ErrorAction Stop
+        & "$env:SystemRoot\System32\tar.exe" -xf $cab -C $destination
+        If ($LASTEXITCODE) { Throw "Vantage Service extraction failed (exit $LASTEXITCODE)." }
+        $helper = Join-Path $destination 'Lenovo.VantageService.InstallerHelper.exe'
+        $process = Start-Process -FilePath $helper -WorkingDirectory $destination -ArgumentList ('/Install "TmpFolder:{0}" "InstFolder:{1}" "InstParam: "' -f $Folder,$destination) -Wait -PassThru -ErrorAction Stop
+        If ($process.ExitCode -ne 0) { Throw "Vantage Service installation failed (exit $($process.ExitCode))." }
+    }
+    $service = Get-Service LenovoVantageService -ErrorAction Stop
+    If ($service.Status -ne 'Running') { Start-Service -Name LenovoVantageService -ErrorAction Stop }
+}
+
+Function Install-OemSoftware {
+    $maker = [string](Get-CimInstance -ClassName Win32_ComputerSystem -ErrorAction SilentlyContinue).Manufacturer
+    If ([string]::IsNullOrWhiteSpace($maker)) { $maker = [string](Get-ItemProperty -LiteralPath 'HKLM:\HARDWARE\DESCRIPTION\System\BIOS' -ErrorAction Stop).SystemManufacturer }
+    If ([string]::IsNullOrWhiteSpace($maker)) { Throw 'Windows could not identify the computer manufacturer.' }
+    $vendor = Switch -Regex ($maker.Trim()) {
+        '^Dell(?: Computer Corporation| Technologies| Inc\.?)?$' { 'Dell' }
+        '^Lenovo(?: Group (?:Ltd\.?|Limited))?$' { 'Lenovo' }
+        '^(?:HP(?: Inc\.?)?|Hewlett[- ]Packard(?: Company)?)$' { 'HP' }
+    }
+    If (!$vendor) { Write-Host "[$(timeStamp)] No manufacturer utility applies to [$maker]."; Return }
+    $arch = (Get-ItemProperty -LiteralPath 'HKLM:\SYSTEM\CurrentControlSet\Control\Session Manager\Environment' -Name PROCESSOR_ARCHITECTURE -ErrorAction Stop).PROCESSOR_ARCHITECTURE
+    If ($vendor -eq 'HP' -and $arch -eq 'ARM64') { Write-Host "[$(timeStamp)] HP Support Assistant does not support Windows on ARM."; Return }
+    Initialize-WinGet
+    If ($vendor -eq 'HP') {
+        Invoke-WinGetInstall 'Microsoft.VCLibs.14'
+        Invoke-WinGetInstall 'HP.SupportAssistant'
+        Return
+    }
+
+    $folder = Join-Path ([IO.Path]::GetTempPath()) ('NCI-OEM-' + [guid]::NewGuid().ToString('N'))
+    $null = New-Item -ItemType Directory -Path $folder -ErrorAction Stop
+    Try {
+        If ($vendor -eq 'Lenovo') {
+            $commercial = Get-AppxPackage -Name E046963F.LenovoSettingsforEnterprise -AllUsers -ErrorAction Stop
+            If ($commercial) {
+                If (!(Get-AppxPackage -Name E046963F.LenovoSettingsforEnterprise -ErrorAction Stop | Where-Object Status -EQ 'Ok')) { Invoke-WinGetInstall '9NR5B8GVVM13' 'msstore' }
+                Install-LenovoServices 'Commercial' $arch $folder
+            } Else {
+                If (!(Get-AppxPackage -Name E046963F.LenovoCompanion -ErrorAction Stop | Where-Object Status -EQ 'Ok')) { Invoke-WinGetInstall '9WZDNCRFJ4MV' 'msstore' }
+                Install-LenovoServices 'Consumer' $arch $folder
+            }
+        } ElseIf ($arch -eq 'ARM64') {
+            $nativePrograms = If ($env:ProgramW6432) { $env:ProgramW6432 } Else { [Environment]::GetFolderPath('ProgramFiles') }
+            $dotnet = Join-Path $nativePrograms 'dotnet'
+            ForEach ($runtimeArch in @('arm64','x64')) {
+                $runtimeRoot = If ($runtimeArch -eq 'x64') { Join-Path $dotnet 'x64' } Else { $dotnet }
+                $shared = Join-Path $runtimeRoot 'shared\Microsoft.WindowsDesktop.App'
+                $ready = Get-ChildItem -LiteralPath $shared -Directory -ErrorAction SilentlyContinue | Where-Object { $_.Name -match '^10\.0\.\d+$' -and [version]$_.Name -ge [version]'10.0.8' }
+                # Both architectures use the same WinGet ID. An existing ARM runtime must not suppress the x64 install.
+                If (!$ready) { Invoke-WinGetInstall 'Microsoft.DotNet.DesktopRuntime.10' 'winget' $runtimeArch -Force }
+            }
+            $cli = Join-Path $nativePrograms 'Dell\CommandUpdate\dcu-cli.exe'
+            If (Test-Path -LiteralPath $cli) {
+                $v = (Get-Item -LiteralPath $cli).VersionInfo
+                If ([version]::new($v.FileMajorPart,$v.FileMinorPart,$v.FileBuildPart,$v.FilePrivatePart) -ge [version]'5.7.1') { Return }
+            }
+            $path = Join-Path $folder 'DellCommandUpdate.exe'
+            Save-OemInstaller 'https://downloads.dell.com/FOLDER14847416M/2/Dell-Command-Update_8CKMK_WINARM64_5.7.1_A00.EXE' $path 'Dell Inc.|Dell Technologies Inc.' 'e91b85ef818ba2c086039032fa7f1f20924bf9eac2e1c04793e85416a7f0f4a2'
+            $process = Start-Process -FilePath $path -ArgumentList '/s' -Wait -PassThru -ErrorAction Stop
+            If ($process.ExitCode -notin @(0,2,3010)) { Throw "Dell Command Update returned exit $($process.ExitCode)." }
+        } Else {
+            $existing = Get-ItemProperty 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\*','HKLM:\SOFTWARE\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall\*' -ErrorAction SilentlyContinue |
+                Where-Object { $_.DisplayName -match '^Dell Command\s*\|?\s*Update.*Universal' } | Select-Object -First 1
+            If ($existing) { Invoke-WinGetInstall 'Microsoft.DotNet.DesktopRuntime.8'; Invoke-WinGetInstall 'Dell.CommandUpdate.Universal' }
+            Else { Invoke-WinGetInstall 'Microsoft.DotNet.DesktopRuntime.10'; Invoke-WinGetInstall 'Dell.CommandUpdate' }
+        }
+    } Finally {
+        Remove-Item -LiteralPath $folder -Recurse -Force -ErrorAction SilentlyContinue
+    }
+}
+
 Function ChocoSoftware {
     [CmdletBinding()]
     Param (
@@ -632,7 +766,7 @@ Function ChocoSoftware {
     $hasChocolatey = $null -ne (Get-Command choco.exe -ErrorAction SilentlyContinue)
     If (!$hasWinGet -and !$hasChocolatey) { Throw 'Neither WinGet nor Chocolatey is available. Select the package-manager prerequisites first.' }
 
-    $updateGPU = ''
+    $gpuPackages = @()
     $failed = [Collections.Generic.List[string]]::new()
     If ($IncludeGpuDrivers) {
         Write-Host "[$(timeStamp)] Detecting GPU for driver selection.." -ForegroundColor Gray
@@ -641,19 +775,9 @@ Function ChocoSoftware {
             $failed.Add('GPU detection')
             Write-Warning "[$(timeStamp)] GPU detection failed: $($_.Exception.Message)"
         }
-            If ( $getGPU -like "*AMD Radeon*" ) {
-                $updateGPU = "amd-ryzen-chipset"
-                $manuGPU = "AMD drivers"
-                    Write-Host "[$(timeStamp)] GPU detected: AMD Radeon — will install [$manuGPU]" -ForegroundColor Cyan
-            } ElseIf ( $getGPU -like "*NVIDIA GeForce*" ) {
-                $updateGPU = "nvidia-display-driver geforce-experience"
-                $manuGPU = "NVIDIA drivers"
-                    Write-Host "[$(timeStamp)] GPU detected: NVIDIA GeForce — will install [$manuGPU]" -ForegroundColor Cyan
-            } Else {
-                $updateGPU = ""
-                $manuGPU = ""
-                    Write-Host "[$(timeStamp)] No recognized GPU detected. Skipping GPU driver install." -ForegroundColor Yellow
-            }
+        If ($getGPU -like '*AMD Radeon*') { $gpuPackages += 'amd-software-adrenalin-edition' }
+        If ($getGPU -like '*NVIDIA GeForce*') { $gpuPackages += 'nvidia-display-driver','nvidia-app' }
+        If (!$gpuPackages) { Write-Host "[$(timeStamp)] No supported Radeon or GeForce GPU detected." -ForegroundColor Gray }
     } Else {
         Write-Host "[$(timeStamp)] GPU driver packages were not selected." -ForegroundColor Gray
     }
@@ -662,23 +786,8 @@ Function ChocoSoftware {
         $installed = $false
         If ($hasWinGet) {
             $wingetId = $packageMap[$package].WinGet
-            Write-Host "[$(timeStamp)] WinGet: installing or updating [$wingetId].." -ForegroundColor Cyan
-            $installExitCode = & {
-                # Windows PowerShell turns redirected native stderr into PowerShell errors.
-                $ErrorActionPreference = 'Continue'
-                & winget.exe install --id $wingetId --exact --silent --accept-package-agreements --accept-source-agreements --disable-interactivity 2>&1 |
-                    Where-Object { $_ -match 'Successfully|installed|upgrade|No available|already' } |
-                    ForEach-Object { Write-Host "[$(timeStamp)] $_" -ForegroundColor Gray }
-                $LASTEXITCODE
-            }
-            $installed = $installExitCode -eq 0
-            If (!$installed) {
-                $installed = & {
-                    $ErrorActionPreference = 'Continue'
-                    & winget.exe list --id $wingetId --exact --accept-source-agreements --disable-interactivity 2>$null | Out-Null
-                    $LASTEXITCODE -eq 0
-                }
-            }
+            Try { Invoke-WinGetInstall $wingetId; $installed = $true }
+            Catch { Write-Warning "[$(timeStamp)] $($_.Exception.Message)" }
         }
         If (!$installed -and $hasChocolatey) {
             $chocoId = $packageMap[$package].Chocolatey
@@ -689,7 +798,6 @@ Function ChocoSoftware {
         If (!$installed) { $failed.Add($package) }
     }
 
-    $gpuPackages = @($updateGPU -split ' ' | Where-Object { $_ })
     If ($gpuPackages) {
         If ($hasChocolatey) {
             Write-Host "[$(timeStamp)] Chocolatey: installing detected GPU tools [$($gpuPackages -join ', ')].." -ForegroundColor Cyan
@@ -899,9 +1007,29 @@ Function WindowsPhotoViewer {
 
 <# =================================================================================================================================
 Function to disable fast startup     #>
+Function Get-FastStartupState {
+    $powerPath = 'HKLM:\SYSTEM\CurrentControlSet\Control\Session Manager\Power'
+    $policyPath = 'HKLM:\SOFTWARE\Policies\Microsoft\Windows\System'
+    Try { $policy = Get-ItemProperty -LiteralPath $policyPath -ErrorAction Stop }
+    Catch [System.Management.Automation.ItemNotFoundException] { $policy = $null }
+    If ($policy.HiberbootEnabled -eq 1) { Return 'Managed (policy requires Fast Startup)' }
+    Try { $local = Get-ItemProperty -LiteralPath $powerPath -ErrorAction Stop }
+    Catch [System.Management.Automation.ItemNotFoundException] { $local = $null }
+    If ($local.HiberbootEnabled -is [int] -and $local.HiberbootEnabled -eq 0) { Return 'Applied' }
+    Return 'Not applied'
+}
+
 Function DisableFastStartup {
-    New-ItemProperty -Path 'HKLM:\SYSTEM\CurrentControlSet\Control\Session Manager\Power' -Name 'HiberbootEnabled' -PropertyType DWord -Value 0 -Force | Out-Null
-    Write-Host "[$(timeStamp)] Fast Startup disabled." -ForegroundColor Gray
+    $path = 'HKLM:\SYSTEM\CurrentControlSet\Control\Session Manager\Power'
+    $state = Get-FastStartupState
+    If ($state -eq 'Applied') { Write-Host "[$(timeStamp)] Fast Startup is already disabled."; Return }
+    Initialize-RegistryKey $path
+    New-ItemProperty -LiteralPath $path -Name HiberbootEnabled -PropertyType DWord -Value 0 -Force -ErrorAction Stop | Out-Null
+    $actual = (Get-ItemProperty -LiteralPath $path -Name HiberbootEnabled -ErrorAction Stop).HiberbootEnabled
+    If ($actual -isnot [int] -or $actual -ne 0) { Throw 'The local Fast Startup setting did not read back as DWORD 0.' }
+    $state = Get-FastStartupState
+    If ($state -ne 'Applied') { Throw "Local Fast Startup is disabled. Effective setting: $state." }
+    Write-Host "[$(timeStamp)] Fast Startup disabled and verified." -ForegroundColor Gray
 }
 
 Function EnableLongPaths {
@@ -1175,7 +1303,7 @@ Function Install-DriverCatalogDownload {
         Invoke-WebRequest -Uri $Download.Uri -OutFile $archive -UseBasicParsing -MaximumRedirection 0 -TimeoutSec 120 -ErrorAction Stop
         If ((Get-FileHash -LiteralPath $archive -Algorithm SHA256 -ErrorAction Stop).Hash -ne $Download.Hash) { Throw 'Microsoft Update Catalog SHA-256 mismatch.' }
         $null = New-Item -ItemType Directory -Path $expanded -ErrorAction Stop
-        & expand.exe $archive '-F:*' $expanded | Out-Null
+        & "$env:SystemRoot\System32\tar.exe" -xf $archive -C $expanded
         If ($LASTEXITCODE -ne 0) { Throw "CAB extraction exited with code $LASTEXITCODE." }
 
         ForEach ($inf in Get-ChildItem -LiteralPath $expanded -Filter '*.inf' -File -Recurse -ErrorAction Stop) {
@@ -2329,10 +2457,10 @@ Function Get-RegistryValueState {
 Function Get-ActionState {
     Param ([string]$ActionId)
     Try {
+        If ($ActionId -eq 'FastStartup') { Return (Get-FastStartupState) }
         If ($ActionId -eq 'NewsTaskbar' -and !(Test-NewsAndInterestsPolicy)) { Return 'Unavailable (Windows 10 policy)' }
         $states = @{
             IPv6=@('HKLM:\SYSTEM\CurrentControlSet\Services\Tcpip6\Parameters','DisabledComponents',32)
-            FastStartup=@('HKLM:\SYSTEM\CurrentControlSet\Control\Session Manager\Power','HiberbootEnabled',0)
             LongPaths=@('HKLM:\SYSTEM\CurrentControlSet\Control\FileSystem','LongPathsEnabled',1)
             FileExtensions=@('HKCU:\SOFTWARE\Microsoft\Windows\CurrentVersion\Explorer\Advanced','HideFileExt',0)
             CEIP=@('HKLM:\SOFTWARE\Policies\Microsoft\SQMClient\Windows','CEIPEnable',0)
@@ -2447,6 +2575,7 @@ Function Get-ActionCatalog {
         New-InstallerAction 'Hardware' 'DeviceHealth' 'Repair devices and missing drivers' 'Checks Plug and Play problems, matches available drivers to the current hardware, and reports unresolved devices.' $false { PnPDevices }
         New-InstallerAction 'Hardware' 'OEMInfo' 'Set OEM support information' 'Prefills detected values and lets you edit the manufacturer, support details, and logo.' $true { AddOEMInfo -Toggle Enable -Manufacturer $script:RunOptions.OEMManufacturer -SupportPhone $script:RunOptions.OEMSupportPhone -SupportURL $script:RunOptions.OEMSupportURL -Logo $script:RunOptions.OEMLogo }
         New-InstallerAction 'Software' 'BaseSoftware' 'Install / update common software' 'Installs common applications through WinGet first, with Chocolatey fallback. Java uses Eclipse Temurin, a free OpenJDK Java runtime.' $false { ChocoSoftware -Packages @($script:RunOptions.SoftwarePackages) -IncludeGpuDrivers ([bool]$script:RunOptions.InstallGpuDrivers) }
+        New-InstallerAction 'Software' 'OemSoftware' 'Install manufacturer support software' 'Detects Dell, Lenovo, or HP hardware and installs its update utility and prerequisites.' $false { Install-OemSoftware }
         New-InstallerAction 'Software' 'DefaultApps' 'Provision Chrome and Adobe defaults' 'Sets Chrome for web links and Adobe Reader for PDF files for every new Windows profile.' $true { Set-DefaultApplicationsForNewProfiles -Chrome ([bool]$script:RunOptions.SetChromeDefault) -AdobePdf ([bool]$script:RunOptions.SetAdobePdfDefault) }
         New-InstallerAction 'Software' 'AdGuard' 'Install AdGuard for Chrome and Edge' 'Uses machine browser policies so AdGuard installs for current and future browser profiles.' $true { Install-AdGuardBrowserPolicies -Chrome ([bool]$script:RunOptions.InstallAdGuardChrome) -Edge ([bool]$script:RunOptions.InstallAdGuardEdge) }
         New-InstallerAction 'Software' 'WindowsUpdates' 'Install Windows and driver updates' 'Runs PSWindowsUpdate and checks the configured Windows Update source for drivers.' $false { WindowUpdatesInstall }
@@ -2510,7 +2639,7 @@ Function Get-PresetActionIds {
     If ($Name -eq 'Custom') { Return @() }
     If ($Name -eq 'Full') { Return @($Catalog | Where-Object { $_.Category -notin @('Repair','Diagnostics','Optional') } | ForEach-Object Id) }
     $minimal = @(
-        'Prerequisites','DeviceHealth','OEMInfo','BaseSoftware','DefaultApps','AdGuard','WindowsUpdates','PhotoViewer','RemoveBloatware','RemoveMcAfee',
+        'Prerequisites','DeviceHealth','OEMInfo','BaseSoftware','OemSoftware','DefaultApps','AdGuard','WindowsUpdates','PhotoViewer','RemoveBloatware','RemoveMcAfee',
         'TimeZone','PowerPlan','DNS','FastStartup','LongPaths','RestorePoints','RenameComputer','AppSuggestions','StartSuggestions','StoreAutoDownload',
         'LoginAnimation','NewsTaskbar','MeetNow','ClassicContextMenu','CEIP','PrivacyAdvertisingId','PrivacyActivityHistory','PrivacyTailoredExperiences',
         'PrivacyDeliveryOptimization','PrivacyLocation','AppsSmartScreen','NumLock','ExplorerThisPC','FileExtensions','DefaultPrinter','SilentApps','StorageSense','ComponentCleanup','RefreshExplorer'
@@ -2594,15 +2723,23 @@ Function New-SettingsBackup {
     ForEach ($actionId in $ActionIds) {
         If (!$specs.ContainsKey($actionId)) { Continue }
         If ($actionId -eq 'NewsTaskbar' -and !(Test-NewsAndInterestsPolicy)) { Continue }
-        ForEach ($spec in $specs[$actionId]) {
-            $item = Get-Item -LiteralPath $spec.Path -ErrorAction SilentlyContinue
-            ForEach ($name in $spec.Names) {
-                $exists = $null -ne $item -and $item.GetValueNames() -contains $name
-                $value = If ($exists) { $item.GetValue($name,$null,[Microsoft.Win32.RegistryValueOptions]::DoNotExpandEnvironmentNames) } Else { $null }
-                $kind = If ($exists) { $item.GetValueKind($name).ToString() } Else { $null }
-                If ($value -is [byte[]]) { $value = [Convert]::ToBase64String($value); $kind = 'Binary' }
-                $registryEntries.Add([pscustomobject]@{ ActionId=$actionId; Path=$spec.Path; Name=$name; Exists=$exists; Kind=$kind; Value=$value })
+        Try {
+            ForEach ($spec in $specs[$actionId]) {
+                Try { $item = Get-Item -LiteralPath $spec.Path -ErrorAction Stop }
+                Catch [System.Management.Automation.ItemNotFoundException] { $item = $null }
+                ForEach ($name in $spec.Names) {
+                    $exists = $null -ne $item -and $item.GetValueNames() -contains $name
+                    $value = $null
+                    If ($exists) { $value = $item.GetValue($name,$null,[Microsoft.Win32.RegistryValueOptions]::DoNotExpandEnvironmentNames) }
+                    $kind = If ($exists) { $item.GetValueKind($name).ToString() } Else { $null }
+                    If ($value -is [byte[]]) { $value = [Convert]::ToBase64String($value); $kind = 'Binary' }
+                    $registryEntries.Add([pscustomobject]@{ ActionId=$actionId; Path=$spec.Path; Name=$name; Exists=$exists; Kind=$kind; Value=$value })
+                }
             }
+        } Catch {
+            If (!$AllowPartial) { Throw }
+            Write-Warning "[$(timeStamp)] Skipping [$actionId]. Registry backup failed: $($_.Exception.Message)"
+            $ActionIds = @($ActionIds | Where-Object { $_ -ne $actionId })
         }
     }
 
@@ -2612,14 +2749,35 @@ Function New-SettingsBackup {
     }
     If ($ActionIds -contains 'PowerPlan') {
         $activeScheme = (powercfg /getactivescheme | Out-String)
-        If ($activeScheme -match '[0-9a-fA-F-]{36}') { $specialEntries.Add([pscustomobject]@{ ActionId='PowerPlan'; Type='PowerScheme'; Value=$Matches[0] }) }
+        If ($LASTEXITCODE -eq 0 -and $activeScheme -match '[0-9a-fA-F-]{36}') {
+            $specialEntries.Add([pscustomobject]@{ ActionId='PowerPlan'; Type='PowerScheme'; Value=$Matches[0] })
+        } Else {
+            If (!$AllowPartial) { Throw 'Windows did not return the active power plan for backup.' }
+            Write-Warning "[$(timeStamp)] Skipping Power Plan. Windows did not return the active scheme."
+            $ActionIds = @($ActionIds | Where-Object { $_ -ne 'PowerPlan' })
+        }
     }
     If ($ActionIds -contains 'RenameComputer') {
         $specialEntries.Add([pscustomobject]@{ ActionId='RenameComputer'; Type='ComputerName'; Value=$env:COMPUTERNAME })
     }
     If ($ActionIds -contains 'DNS') {
-        ForEach ($adapter in @(Get-DnsClientServerAddress -ErrorAction Stop)) {
-            $specialEntries.Add([pscustomobject]@{ ActionId='DNS'; Type='DnsServers'; InterfaceIndex=$adapter.InterfaceIndex; AddressFamily=[string]$adapter.AddressFamily; Value=@($adapter.ServerAddresses) })
+        Try {
+            ForEach ($adapter in @(Get-NetAdapter -ErrorAction Stop | Where-Object Status -EQ Up)) {
+                $guid = ([guid]$adapter.InterfaceGuid).ToString('B')
+                ForEach ($family in @('IPv4','IPv6')) {
+                    $protocol = If ($family -eq 'IPv4') { 'Tcpip' } Else { 'Tcpip6' }
+                    $path = "HKLM:\SYSTEM\CurrentControlSet\Services\$protocol\Parameters\Interfaces\$guid"
+                    Try { $settings = Get-ItemProperty -LiteralPath $path -ErrorAction Stop }
+                    Catch [System.Management.Automation.ItemNotFoundException] { $settings = $null }
+                    # Only explicitly configured addresses should be static after restore. DHCP leases can change.
+                    $servers = @($settings.NameServer -split '[,;\s]+' | Where-Object { $_ })
+                    $specialEntries.Add([pscustomobject]@{ ActionId='DNS'; Type='DnsServers'; InterfaceGuid=$guid; InterfaceIndex=$adapter.InterfaceIndex; AddressFamily=$family; Value=$servers })
+                }
+            }
+        } Catch {
+            If (!$AllowPartial) { Throw }
+            Write-Warning "[$(timeStamp)] Skipping DNS. Interface backup failed: $($_.Exception.Message)"
+            $ActionIds = @($ActionIds | Where-Object { $_ -ne 'DNS' })
         }
     }
     If ($ActionIds -contains 'ClassicContextMenu') {
@@ -2673,6 +2831,7 @@ Function Restore-SettingsBackup {
     If ($backup.SchemaVersion -ne 1) { Throw "Unsupported backup schema [$($backup.SchemaVersion)]." }
     If (!$ActionIds -or $ActionIds.Count -eq 0) { $ActionIds = @($backup.Actions) }
 
+    $ActionIds = @($ActionIds | Where-Object { $_ -in $backup.Actions })
     $specs = Get-RegistryBackupSpecs
     $allowed = @{}
     ForEach ($actionId in $ActionIds) {
@@ -2688,7 +2847,12 @@ Function Restore-SettingsBackup {
         If ($entry.Exists) {
             If ($entry.Kind -notin @('String','ExpandString','Binary','DWord','MultiString','QWord')) { Throw "Unsafe registry type [$($entry.Kind)] in backup." }
             Initialize-RegistryKey $entry.Path
-            $value = If ($entry.Kind -eq 'Binary') { [Convert]::FromBase64String([string]$entry.Value) } Else { $entry.Value }
+            $value = $entry.Value
+            If ($entry.Kind -eq 'Binary') {
+                If ($value -is [string]) { $value = [Convert]::FromBase64String($value) }
+                Else { $value = [byte[]]$value }
+            }
+            If ($entry.Kind -eq 'MultiString') { $value = [string[]]@($value) }
             New-ItemProperty -Path $entry.Path -Name $entry.Name -PropertyType $entry.Kind -Value $value -Force | Out-Null
         } ElseIf (Test-Path -LiteralPath $entry.Path) {
             Remove-ItemProperty -LiteralPath $entry.Path -Name $entry.Name -Force -ErrorAction SilentlyContinue
@@ -2696,15 +2860,26 @@ Function Restore-SettingsBackup {
         Write-Host "[$(timeStamp)] Restored [$($entry.ActionId)] $($entry.Name)." -ForegroundColor Gray
     }
 
+    $specialTypes = @{ TimeZone='TimeZone'; PowerPlan='PowerScheme'; RenameComputer='ComputerName'; DNS='DnsServers'; ClassicContextMenu='ContextMenu'; DefaultApps='DefaultAssociations' }
     ForEach ($entry in $backup.Special) {
-        If ($ActionIds -notcontains $entry.ActionId) { Continue }
+        If ($ActionIds -notcontains $entry.ActionId -or !$specialTypes.ContainsKey([string]$entry.ActionId) -or $specialTypes[$entry.ActionId] -ne $entry.Type) { Continue }
         Switch ($entry.Type) {
             'TimeZone' { Set-TimeZone -Id ([string]$entry.Value) }
             'PowerScheme' { If ([string]$entry.Value -match '^[0-9a-fA-F-]{36}$') { powercfg /setactive $entry.Value | Out-Null } }
             'ComputerName' { If ((Test-ComputerName -Name ([string]$entry.Value)) -and [string]$entry.Value -ine $env:COMPUTERNAME) { Rename-Computer -NewName $entry.Value -Force } }
             'DnsServers' {
-                $adapter = Get-DnsClientServerAddress -InterfaceIndex ([int]$entry.InterfaceIndex) |
-                    Where-Object { [string]$_.AddressFamily -eq [string]$entry.AddressFamily }
+                $index = [int]$entry.InterfaceIndex
+                If ($entry.InterfaceGuid) {
+                    $nic = Get-NetAdapter -IncludeHidden -ErrorAction Stop | Where-Object { ([guid]$_.InterfaceGuid) -eq [guid]$entry.InterfaceGuid } | Select-Object -First 1
+                    If (!$nic) { Write-Warning "DNS adapter [$($entry.InterfaceGuid)] is unavailable."; Continue }
+                    $index = $nic.InterfaceIndex
+                }
+                $family = Switch ([string]$entry.AddressFamily) {
+                    { $_ -in @('2','IPv4','InterNetwork') } { 'IPv4' }
+                    { $_ -in @('23','IPv6','InterNetworkV6') } { 'IPv6' }
+                    Default { Throw "Unsupported DNS address family [$($entry.AddressFamily)]." }
+                }
+                $adapter = Get-DnsClientServerAddress -InterfaceIndex $index -AddressFamily $family -ErrorAction SilentlyContinue
                 If (!$adapter) { Write-Warning "DNS interface [$($entry.InterfaceIndex)] and address family [$($entry.AddressFamily)] are unavailable."; Continue }
                 $servers = @($entry.Value | Where-Object { $_ })
                 If ($servers) { Set-DnsClientServerAddress -InputObject $adapter -ServerAddresses $servers -ErrorAction Stop }
@@ -3190,7 +3365,7 @@ Function Show-InstallerGui {
         $stateValue = Get-ActionState -ActionId ([string]$Row.Cells['Id'].Value)
         $color = Switch -Regex ($stateValue) {
             '^(Applied|Ready|Clean|Dynamic)' { [Drawing.Color]::FromArgb(34,197,94); Break }
-            '^(Partial|Needs input|Check on run|Unavailable)' { [Drawing.Color]::FromArgb(245,158,11); Break }
+            '^(Partial|Managed|Needs input|Check on run|Unavailable)' { [Drawing.Color]::FromArgb(245,158,11); Break }
             '^(Not applied|Missing|Detected|Different)' { [Drawing.Color]::FromArgb(239,68,68); Break }
             Default { [Drawing.Color]::FromArgb(148,163,184) }
         }
@@ -3428,6 +3603,7 @@ If ($SelfTest) {
     If ($weatherTest.Count -ne 4 -or $weatherTest[0] -notmatch '^\s*┌' -or $weatherTest[-1] -notmatch '^└') { Throw 'Current-day weather extraction self-test failed.' }
     ForEach ($presetName in @('Full','Minimal')) {
         $presetIds = @(Get-PresetActionIds -Catalog $catalog -Name $presetName)
+        If ('OemSoftware' -notin $presetIds -or 'FastStartup' -notin $presetIds) { Throw "Preset [$presetName] is missing a setup action." }
         If (!$presetIds -or @($presetIds | Where-Object { $_ -notin $catalog.Id })) { Throw "Preset [$presetName] contains invalid actions." }
     }
     If (@(Get-PresetActionIds -Catalog $catalog -Name Full | Where-Object { $_ -in @($catalog | Where-Object Category -In @('Repair','Diagnostics','Optional') | ForEach-Object Id) }).Count) { Throw 'The Full preset must not run repairs, reports, or optional-risk actions automatically.' }
@@ -3461,6 +3637,102 @@ If ($SelfTest) {
         } Finally {
             $script:PSWindowsUpdateReady = $false
         }
+    }
+    & {
+        $fixture = @{ Maker=''; Arch='AMD64'; Universal=$false; Commercial=$false; CurrentApp=$false; FailId='' }
+        $calls = [Collections.Generic.List[string]]::new()
+        Function Get-CimInstance { Param($ClassName,$ErrorAction) @{ Manufacturer=$fixture.Maker } }
+        Function Get-ItemProperty {
+            Param($Path,$LiteralPath,$Name,$ErrorAction)
+            If ($Name -eq 'PROCESSOR_ARCHITECTURE') { Return @{ PROCESSOR_ARCHITECTURE=$fixture.Arch } }
+            If ($LiteralPath -like '*\BIOS') { Return @{ SystemManufacturer='Hewlett-Packard' } }
+            If ($fixture.Universal) { Return @{ DisplayName='Dell Command | Update for Windows Universal' } }
+        }
+        Function Initialize-WinGet { $calls.Add('WinGet') }
+        Function Invoke-WinGetInstall {
+            Param($Id,$Source='winget',$Architecture,[switch]$Force)
+            $calls.Add("$Source/$Id/$Architecture")
+            If ($Architecture -and !$Force) { Throw 'Missing cross-architecture runtime install.' }
+            If ($Id -eq $fixture.FailId) { Throw 'Simulated dependency failure.' }
+        }
+        Function Get-AppxPackage {
+            Param($Name,[switch]$AllUsers,$ErrorAction)
+            If (($AllUsers -and $fixture.Commercial) -or (!$AllUsers -and $fixture.CurrentApp)) { [pscustomobject]@{ Status='Ok' } }
+        }
+        Function Install-LenovoServices { Param($Edition,$Arch,$Folder) $calls.Add("Services/$Edition/$Arch") }
+        Function Test-Path { Param($LiteralPath) Return $false }
+        Function Get-ChildItem { Param($LiteralPath,[switch]$Directory,$ErrorAction) }
+        Function Save-OemInstaller { Param($Uri,$Path,$Publisher,$Sha256) If ($Uri -notlike '*WINARM64*' -or $Sha256.Length -ne 64) { Throw 'Invalid Dell ARM64 package.' }; $calls.Add('DellDownload') }
+        Function Start-Process { Param($FilePath,$ArgumentList,[switch]$Wait,[switch]$PassThru,$ErrorAction) $calls.Add("DellSetup/$ArgumentList"); Return @{ ExitCode=2 } }
+        Function Test-OemRoute {
+            Param($Maker,$Expected)
+            $fixture.Maker=$Maker
+            $calls.Clear()
+            Install-OemSoftware 6>$null
+            If (($calls -join ',') -ne $Expected) { Throw "OEM routing failed for [$Maker]: $($calls -join ',')." }
+        }
+        Test-OemRoute 'System manufacturer' ''
+        Test-OemRoute 'Dell Inc.' 'WinGet,winget/Microsoft.DotNet.DesktopRuntime.10/,winget/Dell.CommandUpdate/'
+        $fixture.Universal=$true
+        Test-OemRoute 'Dell Technologies' 'WinGet,winget/Microsoft.DotNet.DesktopRuntime.8/,winget/Dell.CommandUpdate.Universal/'
+        Test-OemRoute 'LENOVO' 'WinGet,msstore/9WZDNCRFJ4MV/,Services/Consumer/AMD64'
+        $fixture.Commercial=$true
+        Test-OemRoute 'Lenovo' 'WinGet,msstore/9NR5B8GVVM13/,Services/Commercial/AMD64'
+        $fixture.CurrentApp=$true
+        Test-OemRoute 'Lenovo' 'WinGet,Services/Commercial/AMD64'
+        Test-OemRoute ' HP Inc. ' 'WinGet,winget/Microsoft.VCLibs.14/,winget/HP.SupportAssistant/'
+        Test-OemRoute '' 'WinGet,winget/Microsoft.VCLibs.14/,winget/HP.SupportAssistant/'
+        $fixture.Arch='ARM64'
+        Test-OemRoute 'Hewlett-Packard' ''
+        Test-OemRoute 'Dell Inc.' 'WinGet,winget/Microsoft.DotNet.DesktopRuntime.10/arm64,winget/Microsoft.DotNet.DesktopRuntime.10/x64,DellDownload,DellSetup//s'
+        $fixture.Arch='AMD64'
+        $fixture.FailId='Microsoft.VCLibs.14'
+        $fixture.Maker='HP'
+        $calls.Clear()
+        $failedAsExpected=$false
+        Try { Install-OemSoftware 6>$null } Catch { $failedAsExpected=$_.Exception.Message -eq 'Simulated dependency failure.' }
+        If (!$failedAsExpected -or $calls.Count -ne 2) { Throw 'OEM dependency failure was ignored.' }
+    }
+    & {
+        $fixture = @{ Local=1; Policy=$null; Writes=0; IgnoreWrite=$false }
+        Function Get-ItemProperty {
+            Param($LiteralPath,$Name,$ErrorAction)
+            If ($LiteralPath -like '*\Policies\*') { Return @{ HiberbootEnabled=$fixture.Policy } }
+            Return @{ HiberbootEnabled=$fixture.Local }
+        }
+        Function Initialize-RegistryKey {}
+        Function New-ItemProperty {
+            Param($LiteralPath,$Name,$Value,$PropertyType,[switch]$Force,$ErrorAction)
+            If ($PropertyType -ne 'DWord' -or $Name -ne 'HiberbootEnabled') { Throw 'Unexpected Fast Startup write.' }
+            $fixture.Writes++
+            If (!$fixture.IgnoreWrite) { $fixture.Local=$Value }
+        }
+        DisableFastStartup 6>$null
+        DisableFastStartup 6>$null
+        If ($fixture.Writes -ne 1 -or (Get-ActionState FastStartup) -ne 'Applied') { Throw 'Fast Startup verification or repeat run failed.' }
+        $fixture.Policy=1
+        $blocked=$false
+        Try { DisableFastStartup 6>$null } Catch { $blocked=$_.Exception.Message -like '*policy requires*' }
+        If (!$blocked -or (Get-ActionState FastStartup) -notlike 'Managed*') { Throw 'Fast Startup policy override was missed.' }
+        $fixture.Policy=0
+        $fixture.Local='0'
+        $fixture.IgnoreWrite=$true
+        $failedReadback=$false
+        Try { DisableFastStartup 6>$null } Catch { $failedReadback=$_.Exception.Message -like '*DWORD 0*' }
+        If (!$failedReadback) { Throw 'Fast Startup accepted a failed registry write.' }
+    }
+    & {
+        $fixture = @{ Ready=$false; Attempted=@() }
+        Function Get-Command { Param($Name,$ErrorAction) If ($fixture.Ready) { 'winget.exe' } }
+        Function Get-AppxPackage { Param($Name,[switch]$AllUsers,$ErrorAction) }
+        Function Initialize-PowerShellGallery { $fixture.Attempted += 'Gallery' }
+        Function Get-Module { Param([switch]$ListAvailable,$Name) }
+        Function Install-Module { Param($Name,$Repository,$Scope,[switch]$Force,[switch]$Confirm,$ErrorAction) $fixture.Attempted += $Name }
+        Function Import-Module { Param($Name,$ErrorAction) }
+        Function Repair-WinGetPackageManager { Param([switch]$Latest,$ErrorAction) $fixture.Attempted += 'Repair'; $fixture.Ready=$true }
+        Initialize-WinGet
+        Initialize-WinGet
+        If (($fixture.Attempted -join ',') -ne 'Gallery,Microsoft.WinGet.Client,Repair') { Throw 'Fresh WinGet setup or repeat-run detection failed.' }
     }
     $driverDevices = @(
         @{ Device='Test network device'; HardwareIds=@('PCI\TEST_NET'); CompatibleIds=@('PCI\TEST_CLASS') }
@@ -3531,8 +3803,9 @@ If ($PauseOnExit) { $forwardArguments += '-PauseOnExit' }
 
 If (!(Test-IsAdministrator)) {
     Write-Host "[$(timeStamp)] Administrator rights are required. Requesting elevation..." -ForegroundColor Yellow
-    $null = Start-ElevatedSelf -ArgumentList $forwardArguments
-    Return
+    $elevated = Start-ElevatedSelf -ArgumentList $forwardArguments
+    $elevated.WaitForExit()
+    Exit $elevated.ExitCode
 }
 
 $ProgressPreference = 'SilentlyContinue'
