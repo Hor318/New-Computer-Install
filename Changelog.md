@@ -3,6 +3,17 @@ _____________________
 ### Newly added features will be updated here. I have added the old versions to the best of my ability.
 
 ------------------------------------------------------------------
+##### Version: 2.0.3
+    - Shows a short SHA-256 beside the GUI version. Each child writes its full SHA-256 and running path into a uniquely named transcript. Open this run's log opens that exact file.
+    - Returns the latest GUI operation result through the local and download launchers, including failed and still-finishing operations.
+    - Isolates report lookup and retention by PC. Checks DNS across active adapters and both address families for Dynamic, and only displays a current-day weather cache.
+    - Preserves unrelated default-app associations after a DISM export failure, protects occupied browser extension policy entries, creates missing Explorer keys, and registers Photo Viewer image paths with spaces.
+    - Preserves domain and policy-managed time sources, checks Windows Time configuration on workgroup PCs, scopes consumer-package removal, and surfaces uninstall, restore, and Windows Update repair failures.
+    - Filters Vantage packages by Lenovo publisher family before registration, waits for delayed Store registration, handles paused and transitioning services, and identifies restart-required prerequisite results.
+    - Handles AMD Adrenalin error 182 per package and checks the installed AMD display drivers before treating the optional tool as skipped. Other GPU and application failures remain visible.
+    - Prefers the registered Vantage app's bundled silent service setup, keeps the Commercial edition when present, and reuses an existing Store-signed app when possible. Logs verified app registration separately and allows 30 seconds for service registration before checking the running state.
+
+------------------------------------------------------------------
 ##### Version: 2.0.2
     - Added automatic Dell Command Update, Lenovo Vantage, and HP Support Assistant installation to Full and Minimal setup. Detects the PC manufacturer and prepares the applicable dependencies.
     - Added WinGet bootstrap for fresh PCs and corrected upgrade failure reporting when an older package is installed.

@@ -8,7 +8,7 @@ _______________
 _______________
 ## How do I run this?
 
-### Version 2.0.2
+### Version 2.0.3
 
 - Double-click `New Computer Install.exe` to run the complete original workflow.
 - Double-click `New Computer Install GUI.bat` to download the current GitHub release and launch its selectable GUI (dark mode by default; light mode is available in the header).
@@ -23,7 +23,7 @@ _______________
 
 The build batch shows source validation, build-module setup, and compilation stages. Its generated EXE contains a `requireAdministrator` manifest, so Windows requests elevation when the EXE launches. The generated EXE is ignored by Git and GitHub Desktop; publish it separately as a release asset when needed.
 
-The GUI creates a timestamped JSON settings backup under `%TEMP%\New Computer Install\Backups` before it applies selected changes. Backups can be exported, imported, and restored per selected option. Live state indicators complete a staggered refresh every three seconds while the elevated PowerShell process runs: green is applied, red is not applied, and orange means partial, needs input, unavailable, or checked only when run. Every option has its own Run Now control, and its state is checked again automatically when the elevated operation finishes. Weather launched from the GUI closes its console automatically and loads the cached current-day forecast into the Weather details pane. Repairs have their own view with individual and Run All controls. The hardware-report option includes an embedded summary plus a View Full Report screen for the branded HTML export; the report header includes Ko-fi, Donate, localized generation time, and version attribution. Reports use one HTML/JSON pair per computer per day, replace that day when rerun, and retain the latest three days. The saved JSON also supplies the cached GUI summary without collecting the hardware inventory again. The tool attempts one pre-change System Restore point per day, so rerunning after a reboot does not create a trail of duplicate restore points. Software installs, updates, bloatware removal, component cleanup, driver work, and other operations marked **Backup: No** are not automatically reversible.
+The GUI creates a timestamped JSON settings backup under `%TEMP%\New Computer Install\Backups` before it applies selected changes. Backups can be exported, imported, and restored per selected option. Live state indicators refresh in batches while the GUI is open: green is applied, red is not applied, and orange means partial, needs input, unavailable, or checked only when run. Every option has its own Run Now control, and its state is checked again automatically when the elevated operation finishes. Weather launched from the GUI closes its console automatically and loads the cached current-day forecast into the Weather details pane. Repairs have their own view with individual and Run All controls. The hardware-report option includes an embedded summary plus a View Full Report screen for the branded HTML export; the report header includes Ko-fi, Donate, localized generation time, and version attribution. Reports use one HTML/JSON pair per computer per day, replace that day when rerun, and retain the latest three days. The saved JSON also supplies the cached GUI summary without collecting the hardware inventory again. The tool attempts one pre-change System Restore point per day, so rerunning after a reboot does not create a trail of duplicate restore points. Software installs, updates, bloatware removal, component cleanup, driver work, and other operations marked **Backup: No** are not automatically reversible.
 
 *Note: You may need to set your execution policy for it to run smoothly. To do so open an elevated powershell session, type ``` Set-ExecutionPolicy RemoteSigned ``` and hit Enter*
 
@@ -32,9 +32,9 @@ It's easy! Either download the .ps1 file, right click, and run with powershell (
 
 > [ChangeLog](https://github.com/Hor318/New-Computer-Install/blob/main/Changelog.md)
 
-The program requests administrator access only when it is ready to apply changes. Console output is also saved to a timestamped log in `C:\Windows\Temp`.
+The compiled installer requests administrator access at launch. When you open the GUI directly from the PowerShell source, it requests elevation when starting an operation. Each operation writes its own timestamped transcript in `C:\Windows\Temp`.
 
-The header shows **Ko-fi**, **Donate**, and **v2.0.2 by Hor318**. The GUI and compiled EXE use the included project icon.
+The header shows **v2.0.3 by Hor318** and the first 12 characters of the running EXE or PS1's SHA-256. Each transcript records the full hash and path. Use **Open this run's log** beside the status message to open that operation's transcript, including after a failed run. The button becomes available when the file exists. The local launcher waits for the GUI and returns its exit code. Closing the GUI during an operation waits for that child. After several operations, the GUI returns the latest operation's result. The GUI and compiled EXE use the included project icon.
 
 The included build batch compiles the PowerShell script as a console-capable EXE so full-run and selected-run output remains visible.
 
@@ -47,10 +47,12 @@ Each selected action reports its own failures and the installer continues with t
 | Hardware | Automatic install |
 | --- | --- |
 | Dell | Dell Command Update and its .NET Desktop Runtime. Setup recognizes an installed Universal edition. Windows on ARM uses Dell’s signed native 5.7.1 installer and both required runtime architectures. Dell determines model eligibility. |
-| Lenovo | Lenovo Vantage from Microsoft Store, or the Commercial edition when already installed. Setup prepares missing System Interface Foundation on Intel/AMD Windows, discovers the matching Vantage Service from Lenovo’s catalog, and verifies the service starts. Store deployment uses the account running setup. |
+| Lenovo | Installs Lenovo Vantage from the Store or keeps the existing Commercial edition. Setup can register an existing Store-signed app for the setup account. It installs missing System Interface Foundation on Intel/AMD Windows and prefers the signed service setup bundled with the app. The Lenovo catalog supplies a fallback. Setup checks the Lenovo package family, gives Windows up to 30 seconds each for Store registration and service registration, and handles a paused or transitioning service. The transcript identifies the registered app and the running Windows service separately. |
 | HP / Hewlett-Packard | HP Support Assistant and its Visual C++ library dependency. HP does not offer Support Assistant for Windows on ARM. |
 
 The action requires internet access to the applicable package sources. Package or policy failures appear in the action summary and the remaining setup continues. Installing a manufacturer utility does not trigger a BIOS or firmware update.
+
+The common software step handles each optional GPU package separately. If AMD Adrenalin returns error 182, setup checks every detected AMD display adapter for a healthy device and a matching signed driver. When those checks pass, setup keeps the driver and logs that Adrenalin was skipped. An unverified driver or another package error appears in the action summary.
 
 **Disable Fast Startup** backs up the local setting, writes `HiberbootEnabled` as DWORD zero, and reads it back. The GUI and log report a conflict when Group Policy requires Fast Startup. Hibernation remains available if it was enabled.
 
@@ -71,16 +73,16 @@ This is a summary of the script's functions
 1. Installs Prerequisites for the script to run
       - WinGet, with Chocolatey retained as a fallback
       - Nuget
-      - Powershell 5.0+
+      - Verifies the installed Windows PowerShell version (5.1 recommended)
       - PSWindowsUpdate Module
-      - Detects and installs drivers for GPU
+      - The common software step installs optional Radeon and GeForce packages when matching graphics hardware is detected
 2. Prefill and edit OEM support information
 3. Display wttr.in's detailed local forecast for the current day
 4. Disable various settings and features
 5. Enable Plug and Play devices that may not be showing up
 6. Install missing drivers for devices
-7. Remove bundled bloatware and machine-registered McAfee products (includes exception list)
-8. Set the timezone to Eastern (customize via function parameters)
+7. Remove bundled bloatware and machine-registered McAfee products using a list of named removal targets
+8. Set the time zone to Eastern by default. Change it in the GUI or with the JSON setting `TimeZone`. Workgroup PCs use time.nist.gov unless Windows time policy applies. Domain members keep their configured source
 9. Set Windows Updates default settings
 10. Set various quality of life settings
 11. Tweak the interface display settings  
@@ -107,15 +109,15 @@ _______________
     - Enable monthly Storage Sense cleanup and start Windows' built-in component cleanup task
     - Detects and installs drivers for GPU
     - Disable app suggestions and installation for OEM / Subscription apps [User]
-    - Disable automatic downloading of apps
+    - Block automatic Store app updates and promoted consumer app delivery
     - Disable fast startup
     - Disable first login animation (Hi! We're installing...)
     - Prefer IPv4 without disabling required Windows IPv6 components
-    - Disable meet now [User]
-    - Disable news and interests from the taskbar [User]
+    - Hide Meet Now through machine policy
+    - Disable News and Interests on supported Windows 10 editions through machine policy
     - Disable show suggestions in the start menu [User]
     - Keep Microsoft Defender SmartScreen enabled for downloaded applications
-    - Disable User Experience Reporting [User]
+    - Disable Windows Customer Experience Improvement reporting through machine policy
     - Disable windows from managing default printers [User]
     - Discover PnP devices
     - Display the network button on the lock screen
@@ -138,12 +140,12 @@ _______________
     - Prevent windows from turning off network adapter to save power
     - Remove a conservative list of known consumer and promotional bloatware without deleting unknown Windows components
     - Remove registered McAfee / WebAdvisor desktop products and provisioned Store packages
-    - Remove widget for news, weather, alerts, etc. from taskbar in Win11
+    - Remove the Windows 11 Web Experience Pack for the account running setup
     - Use the classic Windows 10 context menu (no "More Options" in Windows 11)
     - Set editable Windows Update active hours, defaulting to 8 PM through 5 AM when the fields are blank
     - Set the computer name from GUI, CLI, or a prompt for default names
     - Set default control panel view [User]
-    - Set default time zone to Eastern (can specify timezone via parameter)
+    - Set default time zone to Eastern (can change the TimeZone setting)
     - Turn off App Suggestions [User]
     - Turn off silent installation of Suggested Apps [User]
     - Turn on Num Lock at startup
@@ -161,7 +163,7 @@ The Windows AI action is inspired by [zoicware/RemoveWindowsAI](https://github.c
 _______________
 > Additional features courtesy of [Sophia script](https://github.com/farag2/Windows-10-Sophia-Script)
 
-    - Disable app smart screen
+    - Keep Microsoft Defender SmartScreen enabled for downloaded applications
     - Disable silent installing of apps [User]
     - Disable windows from managing default printers [User]
     - Disable windows ink workspace [User]
@@ -172,5 +174,5 @@ _______________
 
 _______________
 ### A detailed log of the installation process can be found here
-> "C:\Windows\Temp\Aar318's New Computer Install" + "-" + $Date + ".log"
+> Example in `%WINDIR%\Temp`: `Aar318's New Computer Install-2026-12-07_14.30.00-<run ID>.log`
 _______________
