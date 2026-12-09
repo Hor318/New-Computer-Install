@@ -3,6 +3,12 @@ _____________________
 ### Newly added features will be updated here. I have added the old versions to the best of my ability.
 
 ------------------------------------------------------------------
+##### Version: 2.0.4
+    - Recovers from Chrome catalog checksum mismatches using Google's current, publisher-verified Enterprise MSI for the native Windows architecture.
+    - Verifies machine-wide Chrome and its web registrations, handles a busy Windows Installer with one retry, and reports restart-required results.
+    - Provisions available Chrome or Adobe defaults independently while preserving unrelated associations and reporting incomplete requests.
+
+------------------------------------------------------------------
 ##### Version: 2.0.3
     - Shows a short SHA-256 beside the GUI version. Each child writes its full SHA-256 and running path into a uniquely named transcript. Open this run's log opens that exact file.
     - Returns the latest GUI operation result through the local and download launchers, including failed and still-finishing operations.

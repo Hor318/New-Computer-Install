@@ -1,8 +1,8 @@
 ﻿<#===============================================================================================================================
-|Version: 2.0.3                                                                                                                |
+|Version: 2.0.4                                                                                                                |
 |By Aaron Horan                                                                                                                  |
 |Created 04.14.2020                                                                                                              |
-|Update 12.04.2026                                                                                                               |
+|Update 12.09.2026                                                                                                               |
 ================================================================================================================================#>
 
 #Requires -Version 5.0
@@ -26,7 +26,7 @@ Param (
 )
 
 $script:AppName = "Aar318's New Computer Install"
-$script:AppVersion = '2.0.3'
+$script:AppVersion = '2.0.4'
 $script:KoFiUrl = 'https://ko-fi.com/M4M81VBQPJ'
 $script:DonateUrl = 'https://streamelements.com/hor318/tip'
 $script:BackupRoot = Join-Path $env:TEMP 'New Computer Install\Backups'
@@ -642,6 +642,7 @@ Function Initialize-WinGet {
 Function Invoke-WinGetInstall {
     Param ([string]$Id,[string]$Source = 'winget',[string]$Architecture,[switch]$Force)
     $flags = @('install','--id',$Id,'--exact','--source',$Source,'--silent','--accept-package-agreements','--accept-source-agreements','--disable-interactivity')
+    If ($Id -eq 'Google.Chrome') { $flags += @('--scope','machine') }
     If ($Architecture) { $flags += @('--architecture',$Architecture) }
     If ($Force) { $flags += '--force' }
     Write-Host "[$(timeStamp)] Installing or updating [$Id] from [$Source]." -ForegroundColor Cyan
@@ -652,12 +653,17 @@ Function Invoke-WinGetInstall {
     }
     Switch ($code) {
         { $_ -in @(0,0x8A15002B,0x8A15004F,0x8A150061,0x8A15010D) } { Return }
-        { $_ -in @(3010,0x8A150109) } { Write-Host "[$(timeStamp)] [$Id] needs a restart to finish."; Return }
-        Default { Throw ('WinGet [{0}] returned 0x{1:X8}.' -f $Id,[int]$code) }
+        { $_ -in @(3010,0x8A150109) } {
+            Write-Host "[$(timeStamp)] [$Id] needs a restart to finish."
+            If ($Id -ne 'Google.Chrome' -or (Get-MachineChromeVersion)) { Return }
+        }
     }
+    $errorDetail = [InvalidOperationException]::new(('WinGet [{0}] returned 0x{1:X8}.' -f $Id,[int]$code))
+    $errorDetail.Data['WinGetExitCode'] = [int]$code
+    Throw $errorDetail
 }
 
-Function Save-OemInstaller {
+Function Save-VerifiedInstaller {
     Param ([uri]$Uri,[string]$Path,[string]$Publisher,[string]$Sha256)
     Invoke-WebRequest -Uri $Uri -OutFile $Path -UseBasicParsing -MaximumRedirection 0 -TimeoutSec 300 -ErrorAction Stop
     If ($Sha256 -and (Get-FileHash -LiteralPath $Path -Algorithm SHA256 -ErrorAction Stop).Hash -ne $Sha256) { Throw "Checksum mismatch for [$($Uri.Segments[-1])]." }
@@ -701,7 +707,7 @@ Function Install-LenovoServices {
         $bits = If ($Architecture -eq 'AMD64') { 64 } Else { 32 }
         $path = Join-Path $Folder 'Foundation.exe'
         Write-Host "[$(timeStamp)] Installing Lenovo System Interface Foundation."
-        Save-OemInstaller "https://filedownload.lenovo.com/enm/sift/core/System-Interface-Foundation-Update-$bits.exe" $path 'Lenovo|Lenovo Group Limited|Lenovo (United States) Inc.'
+        Save-VerifiedInstaller "https://filedownload.lenovo.com/enm/sift/core/System-Interface-Foundation-Update-$bits.exe" $path 'Lenovo|Lenovo Group Limited|Lenovo (United States) Inc.'
         $process = Start-Process -FilePath $path -ArgumentList '/VERYSILENT /SUPPRESSMSGBOXES /NORESTART' -Wait -PassThru -ErrorAction Stop
         If ($process.ExitCode -notin @(0,3010)) { Throw "Lenovo System Interface Foundation setup returned exit $($process.ExitCode)." }
         If (!(Get-Service ImControllerService -ErrorAction SilentlyContinue)) {
@@ -732,7 +738,7 @@ Function Install-LenovoServices {
             $service = $xml.SelectSingleNode("//Subscription[@associatedApp='$VantageEdition']/Services/Service[@name='Lenovo Vantage Service' and not(Filter)]")
             If ($service.version -notmatch '^\d+\.\d+\.\d+\.\d+$' -or $service.file -ne "VantageService.$($service.version).ms.cab" -or $service.hash -notmatch '^[a-f0-9]{64}$') { Throw 'Lenovo did not publish a valid base Vantage Service package for this edition.' }
             $cab = Join-Path $Folder 'Service.cab'
-            Save-OemInstaller "$serviceRoot/packages/svc/$($service.file)" $cab 'Lenovo|Lenovo Group Limited' $service.hash
+            Save-VerifiedInstaller "$serviceRoot/packages/svc/$($service.file)" $cab 'Lenovo|Lenovo Group Limited' $service.hash
             $programs = [Environment]::GetFolderPath('ProgramFilesX86')
             If (!$programs) { $programs = [Environment]::GetFolderPath('ProgramFiles') }
             $destination = Join-Path $programs "Lenovo\VantageService\$($service.version)"
@@ -838,7 +844,7 @@ Function Install-OemSoftware {
                 If ([version]::new($v.FileMajorPart,$v.FileMinorPart,$v.FileBuildPart,$v.FilePrivatePart) -ge [version]'5.7.1') { Return }
             }
             $path = Join-Path $folder 'DellCommandUpdate.exe'
-            Save-OemInstaller 'https://downloads.dell.com/FOLDER14847416M/2/Dell-Command-Update_8CKMK_WINARM64_5.7.1_A00.EXE' $path 'Dell Inc.|Dell Technologies Inc.' 'e91b85ef818ba2c086039032fa7f1f20924bf9eac2e1c04793e85416a7f0f4a2'
+            Save-VerifiedInstaller 'https://downloads.dell.com/FOLDER14847416M/2/Dell-Command-Update_8CKMK_WINARM64_5.7.1_A00.EXE' $path 'Dell Inc.|Dell Technologies Inc.' 'e91b85ef818ba2c086039032fa7f1f20924bf9eac2e1c04793e85416a7f0f4a2'
             $process = Start-Process -FilePath $path -ArgumentList '/s' -Wait -PassThru -ErrorAction Stop
             If ($process.ExitCode -notin @(0,2,3010)) { Throw "Dell Command Update returned exit $($process.ExitCode)." }
         } Else {
@@ -863,6 +869,79 @@ Function Test-AmdDisplayDriver {
     Return $true
 }
 
+Function Get-MachineChromeVersion {
+    $roots = @($env:ProgramW6432,$env:ProgramFiles,[Environment]::GetEnvironmentVariable('ProgramFiles(x86)')) | Where-Object { $_ } | Select-Object -Unique
+    ForEach ($root in $roots) {
+        $exe = Join-Path $root 'Google\Chrome\Application\chrome.exe'
+        If (![IO.File]::Exists($exe)) { Continue }
+        $info = [Diagnostics.FileVersionInfo]::GetVersionInfo($exe)
+        $version = $null
+        If ($info.ProductName -ne 'Google Chrome' -or ![version]::TryParse($info.ProductVersion,[ref]$version)) { Continue }
+        ForEach ($id in 'http','https','.htm','.html') {
+            If (!(Get-RegisteredAssociation -Application Chrome -Identifier $id)) { Return $null }
+        }
+        Return $version
+    }
+}
+
+Function Get-ChromeMsiVersion {
+    Param ([string]$Path)
+    $installer = New-Object -ComObject WindowsInstaller.Installer
+    $database = $null
+    $view = $null
+    Try {
+        $database = $installer.OpenDatabase($Path,0)
+        $view = $database.OpenView("SELECT Property, Value FROM Property WHERE Property='ProductName' OR Property='ProductVersion'")
+        [void]$view.Execute()
+        $properties = @{}
+        While ($row = $view.Fetch()) {
+            Try { $properties[$row.StringData(1)] = $row.StringData(2) }
+            Finally { [void][Runtime.InteropServices.Marshal]::FinalReleaseComObject($row) }
+        }
+        If ($properties.ProductName -ne 'Google Chrome' -or !$properties.ProductVersion) { Throw 'Unexpected Chrome MSI product metadata.' }
+        Return [version]$properties.ProductVersion
+    } Finally {
+        If ($view) { [void]$view.Close(); [void][Runtime.InteropServices.Marshal]::FinalReleaseComObject($view) }
+        If ($database) { [void][Runtime.InteropServices.Marshal]::FinalReleaseComObject($database) }
+        [void][Runtime.InteropServices.Marshal]::FinalReleaseComObject($installer)
+    }
+}
+
+Function Install-ChromeEnterprise {
+    $arch = (Get-ItemProperty -LiteralPath 'HKLM:\SYSTEM\CurrentControlSet\Control\Session Manager\Environment' -Name PROCESSOR_ARCHITECTURE -ErrorAction Stop).PROCESSOR_ARCHITECTURE
+    $file = Switch ($arch) {
+        'AMD64' { 'googlechromestandaloneenterprise64.msi' }
+        'ARM64' { 'googlechromestandaloneenterprise_arm64.msi' }
+        'x86'   { 'googlechromestandaloneenterprise.msi' }
+        Default { Throw "Unsupported Windows architecture for Chrome: [$arch]." }
+    }
+    $folder = [IO.Directory]::CreateDirectory((Join-Path ([IO.Path]::GetTempPath()) ('NCI-Chrome-' + [guid]::NewGuid().ToString('N'))))
+    $path = Join-Path $folder.FullName $file
+    Try {
+        Write-Host "[$(timeStamp)] Downloading Google's signed Chrome Enterprise installer for $arch." -ForegroundColor Cyan
+        Save-VerifiedInstaller "https://dl.google.com/dl/chrome/install/$file" $path 'Google LLC'
+        $target = Get-ChromeMsiVersion $path
+        $current = Get-MachineChromeVersion
+        If ($current -and $current -ge $target) {
+            Write-Host "[$(timeStamp)] Machine-wide Chrome $current is registered and meets the signed MSI version $target."
+            Return
+        }
+        $msiexec = Join-Path $env:SystemRoot 'System32\msiexec.exe'
+        $arguments = "/i ""$path"" /qn /norestart"
+        $code = (Start-Process -FilePath $msiexec -ArgumentList $arguments -Wait -PassThru -ErrorAction Stop).ExitCode
+        If ($code -eq 1618) {
+            Write-Host "[$(timeStamp)] Windows Installer is busy. Retrying Chrome once in 15 seconds."
+            Start-Sleep -Seconds 15
+            $code = (Start-Process -FilePath $msiexec -ArgumentList $arguments -Wait -PassThru -ErrorAction Stop).ExitCode
+        }
+        If ($code -notin @(0,1641,3010)) { Throw "Google Chrome MSI $target returned exit code $code." }
+        If ($code -ne 0) { Write-Warning "Chrome MSI returned $code. A restart is required to finish setup." }
+        $current = Get-MachineChromeVersion
+        If (!$current -or $current -lt $target) { Throw "Chrome MSI $target returned $code, but the expected machine-wide browser and web associations could not be verified. If a restart is pending, restart and rerun setup." }
+        Write-Host "[$(timeStamp)] Verified machine-wide Chrome $current and its web associations." -ForegroundColor Green
+    } Finally { $folder.Delete($true) }
+}
+
 Function ChocoSoftware {
     [CmdletBinding()]
     Param (
@@ -883,7 +962,8 @@ Function ChocoSoftware {
     If (!$Packages -and !$IncludeGpuDrivers) { Write-Host "[$(timeStamp)] No software packages selected." -ForegroundColor Gray; Return }
     $hasWinGet = $null -ne (Get-Command winget.exe -ErrorAction SilentlyContinue)
     $hasChocolatey = $null -ne (Get-Command choco.exe -ErrorAction SilentlyContinue)
-    If (!$hasWinGet -and !$hasChocolatey) { Throw 'Neither WinGet nor Chocolatey is available. Select the package-manager prerequisites first.' }
+
+    If (!$hasWinGet -and !$hasChocolatey -and 'googlechrome' -notin $Packages) { Throw 'Neither WinGet nor Chocolatey is available. Select the package-manager prerequisites first.' }
 
     $gpuPackages = @()
     $failed = [Collections.Generic.List[string]]::new()
@@ -903,18 +983,45 @@ Function ChocoSoftware {
 
     ForEach ($package in $Packages) {
         $installed = $false
+        $chrome = $package -eq 'googlechrome'
+        $manifestMismatch = $false
         If ($hasWinGet) {
             $wingetId = $packageMap[$package].WinGet
             Try { Invoke-WinGetInstall $wingetId; $installed = $true }
-            Catch { Write-Warning "[$(timeStamp)] $($_.Exception.Message)" }
+            Catch {
+                Write-Warning "[$(timeStamp)] $($_.Exception.Message)"
+                $code = $_.Exception.Data['WinGetExitCode']
+                If ($chrome -and $code -in @(0x8A15003A,0x8A15010F,0x800704EC,0x80070659,1625)) {
+                    $failed.Add("Chrome installation blocked by policy: $($_.Exception.Message)")
+                    Continue
+                }
+                If ($chrome -and $code -in @(1641,3010,0x8A150109,0x8A15010A,0x8A15010B)) {
+                    $failed.Add("Chrome requires a restart before installation can be verified. Restart and rerun setup.")
+                    Continue
+                }
+                $manifestMismatch = $chrome -and $code -eq 0x8A150011
+            }
         }
-        If (!$installed -and $hasChocolatey) {
+        If (!$installed -and !$manifestMismatch -and $hasChocolatey) {
             $chocoId = $packageMap[$package].Chocolatey
             Write-Host "[$(timeStamp)] Chocolatey fallback: installing or updating [$chocoId].." -ForegroundColor Yellow
             & choco.exe upgrade $chocoId -y --limit-output --no-progress
-            $installed = $LASTEXITCODE -in @(0,1641,3010)
+            $chocoCode = $LASTEXITCODE
+            If ($chrome -and $chocoCode -eq 1625) { $failed.Add('Chrome installation blocked by Windows Installer policy (1625).'); Continue }
+            If ($chrome -and $chocoCode -in @(1641,3010)) {
+                Write-Warning "Chocolatey reported that Chrome requires a restart ($chocoCode)."
+                If (!(Get-MachineChromeVersion)) { $failed.Add('Restart and rerun setup to verify Chrome.'); Continue }
+            }
+            $installed = $chocoCode -in @(0,1641,3010)
         }
-        If (!$installed) { $failed.Add($package) }
+        If ($chrome) {
+            Try {
+                If (!$installed -or !(Get-MachineChromeVersion)) {
+                    If ($manifestMismatch) { Write-Host "[$(timeStamp)] WinGet rejected the Chrome catalog hash. Checking the current package directly with Google." }
+                    Install-ChromeEnterprise
+                }
+            } Catch { $failed.Add("Google Chrome: $($_.Exception.Message)") }
+        } ElseIf (!$installed) { $failed.Add($package) }
     }
 
     If ($gpuPackages) {
@@ -1009,10 +1116,11 @@ Function Get-RegisteredAssociation {
         ForEach ($key in $capabilityKeys) {
             $leaf = If ($Identifier -in @('http','https')) { 'URLAssociations' } Else { 'FileAssociations' }
             $values = Get-ItemProperty (Join-Path $key $leaf) -ErrorAction SilentlyContinue
+            If (!$values) { Continue }
             $property = $values.PSObject.Properties[$Identifier]
-            If ($property.Value) { Return [string]$property.Value }
+            If ($property.Value -and (Test-Path -LiteralPath "HKLM:\SOFTWARE\Classes\$($property.Value)\shell\open\command")) { Return [string]$property.Value }
         }
-        If (Test-Path 'Registry::HKEY_CLASSES_ROOT\ChromeHTML') { Return 'ChromeHTML' }
+        If (Test-Path -LiteralPath 'HKLM:\SOFTWARE\Classes\ChromeHTML\shell\open\command') { Return 'ChromeHTML' }
     }
 
     If ($Application -eq 'Adobe') {
@@ -1021,6 +1129,7 @@ Function Get-RegisteredAssociation {
             ForEach ($property in @($registered.PSObject.Properties | Where-Object { $_.Name -match 'Adobe|Acrobat' })) {
                 $capabilityPath = "Registry::HKEY_LOCAL_MACHINE\$($property.Value)\FileAssociations"
                 $values = Get-ItemProperty $capabilityPath -ErrorAction SilentlyContinue
+                If (!$values) { Continue }
                 $association = $values.PSObject.Properties[$Identifier]
                 If ($association.Value) { Return [string]$association.Value }
             }
@@ -1034,19 +1143,29 @@ Function Set-DefaultApplicationsForNewProfiles {
     Param ([bool]$Chrome=$true,[bool]$AdobePdf=$true)
 
     $associations = [ordered]@{}
+    $unavailable = [Collections.Generic.List[string]]::new()
     If ($Chrome) {
+        $web = [ordered]@{}
         ForEach ($identifier in @('http','https','.htm','.html')) {
             $progId = Get-RegisteredAssociation -Application Chrome -Identifier $identifier
-            If (!$progId) { Throw "Google Chrome is not registered for [$identifier]. Install Chrome before provisioning default apps." }
-            $associations[$identifier] = [pscustomobject]@{ ProgId=$progId; Name='Google Chrome' }
+            If (!$progId) {
+                $unavailable.Add("Google Chrome is not registered for [$identifier].")
+                Break
+            }
+            $web[$identifier] = [pscustomobject]@{ ProgId=$progId; Name='Google Chrome' }
         }
+        If ($web.Count -eq 4) { ForEach ($identifier in $web.Keys) { $associations[$identifier] = $web[$identifier] } }
     }
     If ($AdobePdf) {
         $progId = Get-RegisteredAssociation -Application Adobe -Identifier '.pdf'
-        If (!$progId) { Throw 'Adobe Reader is not registered for PDF files. Install Adobe Reader before provisioning default apps.' }
-        $associations['.pdf'] = [pscustomobject]@{ ProgId=$progId; Name='Adobe Acrobat Reader' }
+        If ($progId) { $associations['.pdf'] = [pscustomobject]@{ ProgId=$progId; Name='Adobe Acrobat Reader' } }
+        Else { $unavailable.Add('Adobe Reader is not registered for PDF files.') }
     }
-    If (!$associations.Count) { Write-Host "[$(timeStamp)] No default application associations selected." -ForegroundColor Yellow; Return }
+    If (!$associations.Count) {
+        If ($unavailable.Count) { Throw ($unavailable -join ' ') }
+        Write-Host "[$(timeStamp)] No default application associations selected." -ForegroundColor Yellow
+        Return
+    }
 
     $xmlPath = Join-Path ([IO.Path]::GetTempPath()) ("NCI-associations-{0}.xml" -f [guid]::NewGuid().ToString('N'))
     Try {
@@ -1065,7 +1184,8 @@ Function Set-DefaultApplicationsForNewProfiles {
         & dism.exe '/Online' ("/Import-DefaultAppAssociations:$xmlPath") | ForEach-Object { Write-Host "[$(timeStamp)] $_" -ForegroundColor Gray }
         If ($LASTEXITCODE -ne 0) { Throw "DISM could not import the default associations (exit code $LASTEXITCODE)." }
     } Finally { Remove-Item -LiteralPath $xmlPath -Force -ErrorAction SilentlyContinue }
-    Write-Host "[$(timeStamp)] Chrome and Adobe defaults were provisioned for new Windows profiles." -ForegroundColor Cyan
+    Write-Host "[$(timeStamp)] Provisioned new-profile defaults for: $($associations.Keys -join ', ')." -ForegroundColor Cyan
+    If ($unavailable.Count) { Throw ($unavailable -join ' ') }
 }
 
 Function Install-AdGuardBrowserPolicies {
@@ -3908,7 +4028,8 @@ If ($SelfTest) {
     }
     & {
         $imports = [Collections.Generic.List[string]]::new()
-        Function Get-RegisteredAssociation { 'Fixture.Browser' }
+        $missingId = ''
+        Function Get-RegisteredAssociation { Param($Application,$Identifier) If ($Identifier -ne $missingId) { 'Fixture.Browser' } }
         Function dism.exe {
             Param($Online,$Operation)
             $file = $Operation.Substring($Operation.IndexOf(':')+1)
@@ -3924,6 +4045,14 @@ If ($SelfTest) {
         Try { Set-DefaultApplicationsForNewProfiles 6>$null; Throw 'Expected DISM export failure.' }
         Catch { If ($_.Exception.Message -notlike '*Could not export current*') { Throw } }
         If ($imports.Count -ne 1) { Throw 'Associations imported after failed export.' }
+        $exportCode=0
+        ForEach ($missingId in @('.html','.pdf')) {
+            $message=''; Try { Set-DefaultApplicationsForNewProfiles 6>$null } Catch { $message=$_.Exception.Message }
+            $ids=@(([xml]$imports[-1]).DefaultAssociations.Association.Identifier)
+            If (!$message -or '.custom' -notin $ids -or $missingId -in $ids) { Throw "Partial default-app provisioning failed for $missingId." }
+            If ($missingId -eq '.html' -and ($ids.Count -ne 2 -or '.pdf' -notin $ids)) { Throw 'Incomplete Chrome group affected PDF defaults.' }
+            If ($missingId -eq '.pdf' -and $ids.Count -ne 5) { Throw 'Missing Adobe registration prevented Chrome provisioning.' }
+        }
     }
     & {
         $folder=[IO.Directory]::CreateDirectory((Join-Path ([IO.Path]::GetTempPath()) ('NCI-restore-test-'+[guid]::NewGuid().ToString('N'))))
@@ -4054,7 +4183,7 @@ If ($SelfTest) {
         Function Install-LenovoServices { Param($Edition,$Arch,$Folder) $calls.Add("Services/$Edition/$Arch") }
         Function Test-Path { Param($LiteralPath) Return $false }
         Function Get-ChildItem { Param($LiteralPath,[switch]$Directory,$ErrorAction) }
-        Function Save-OemInstaller { Param($Uri,$Path,$Publisher,$Sha256) If ($Uri -notlike '*WINARM64*' -or $Sha256.Length -ne 64) { Throw 'Invalid Dell ARM64 package.' }; $calls.Add('DellDownload') }
+        Function Save-VerifiedInstaller { Param($Uri,$Path,$Publisher,$Sha256) If ($Uri -notlike '*WINARM64*' -or $Sha256.Length -ne 64) { Throw 'Invalid Dell ARM64 package.' }; $calls.Add('DellDownload') }
         Function Start-Process { Param($FilePath,$ArgumentList,[switch]$Wait,[switch]$PassThru,$ErrorAction) $calls.Add("DellSetup/$ArgumentList"); Return @{ ExitCode=2 } }
         Function Test-OemRoute {
             Param($Maker,$Expected)
@@ -4214,6 +4343,87 @@ If ($SelfTest) {
         Initialize-WinGet
         Initialize-WinGet
         If (($fixture.Attempted -join ',') -ne 'Gallery,Microsoft.WinGet.Client,Repair') { Throw 'Fresh WinGet setup or repeat-run detection failed.' }
+    }
+    & {
+        # Exercise the same BaseSoftware command used by Full, Minimal, CLI and GUI Run Now.
+        $action = Resolve-ActionSelection $catalog -Requested BaseSoftware
+        $options = $script:RunOptions
+        $fixture = @{ WinGet=$true; Choco=$true; WingetCode=0x8A150011; ChocoCode=1; Arch='AMD64'; Current=$null; MsiCode=0; Busy=$false; Register=$true; Signature='Valid'; Publisher='Google LLC'; Path='' }
+        $calls = [Collections.Generic.List[string]]::new()
+        Function Get-Command { Param($Name,$ErrorAction) If (($Name -eq 'winget.exe' -and $fixture.WinGet) -or ($Name -eq 'choco.exe' -and $fixture.Choco)) { Return $Name } }
+        Function winget.exe {
+            $id = $args[[array]::IndexOf($args,'--id')+1]
+            $calls.Add($id)
+            If ($id -eq 'Google.Chrome') {
+                If ('--scope' -notin $args -or 'machine' -notin $args) { Throw 'Chrome WinGet scope changed.' }
+                $global:LASTEXITCODE=$fixture.WingetCode
+            } Else { $global:LASTEXITCODE=0 }
+        }
+        Function choco.exe { $calls.Add('choco'); $global:LASTEXITCODE=$fixture.ChocoCode }
+        Function Get-ItemProperty { @{ PROCESSOR_ARCHITECTURE=$fixture.Arch } }
+        Function Get-MachineChromeVersion { $fixture.Current }
+        Function Invoke-WebRequest {
+            Param($Uri,$OutFile,[switch]$UseBasicParsing,$MaximumRedirection,$TimeoutSec,$ErrorAction)
+            If ($Uri.Host -ne 'dl.google.com' -or $Uri.Scheme -ne 'https' -or $MaximumRedirection -ne 0) { Throw 'Unexpected Chrome download origin.' }
+            $calls.Add($Uri.Segments[-1]); $fixture.Path=$OutFile
+            [IO.File]::WriteAllText($OutFile,'fixture')
+        }
+        Function Get-AuthenticodeSignature {
+            $cert=[pscustomobject]@{ Name=$fixture.Publisher }
+            $cert | Add-Member ScriptMethod GetNameInfo { Param($Kind,$Issuer) $this.Name }
+            @{ Status=$fixture.Signature; SignerCertificate=$cert }
+        }
+        Function Get-ChromeMsiVersion { [version]'159.0.8154.59' }
+        Function Start-Sleep { Param($Seconds) If ($Seconds -ne 15) { Throw 'Unexpected retry delay.' } }
+        Function Start-Process {
+            Param($FilePath,$ArgumentList,[switch]$Wait,[switch]$PassThru,$ErrorAction)
+            If ($FilePath -ne (Join-Path $env:SystemRoot 'System32\msiexec.exe') -or $ArgumentList -ne ('/i "{0}" /qn /norestart' -f $fixture.Path) -or !$Wait -or !$PassThru) { Throw 'Unexpected Chrome MSI invocation.' }
+            $calls.Add('msi')
+            If ($fixture.Busy) { $fixture.Busy=$false; Return @{ExitCode=1618} }
+            If ($fixture.Register) { $fixture.Current=[version]'159.0.8154.59' }
+            Return @{ExitCode=$fixture.MsiCode}
+        }
+        Function Test-ChromeSoftwareRun {
+            Param([string]$ExpectedError)
+            $calls.Clear()
+            $message=''; Try { & $action.Command 3>$null 6>$null | Out-Null } Catch { $message=$_.Exception.Message }
+            If (($ExpectedError -and $message -notlike "*$ExpectedError*") -or (!$ExpectedError -and $message)) { Throw "Unexpected Chrome outcome: $message" }
+            If ($fixture.Path -and [IO.Directory]::Exists([IO.Path]::GetDirectoryName($fixture.Path))) { Throw 'Chrome installer staging folder was left behind.' }
+        }
+        Try {
+            $script:RunOptions=@{SoftwarePackages=@('googlechrome','7zip');InstallGpuDrivers=$false}
+            ForEach ($case in @(@('AMD64','64'),@('ARM64','_arm64'),@('x86',''))) {
+                $fixture.Arch=$case[0]; $fixture.Current=$null
+                Test-ChromeSoftwareRun
+                If (($calls -join ',') -ne "Google.Chrome,googlechromestandaloneenterprise$($case[1]).msi,msi,7zip.7zip") { Throw "Chrome recovery order failed for $($case[0]): $calls" }
+            }
+            $fixture.WingetCode=0; Test-ChromeSoftwareRun
+            If (($calls -join ',') -ne 'Google.Chrome,7zip.7zip') { Throw 'Healthy Chrome was reinstalled.' }
+            $fixture.Current=$null; $fixture.Busy=$true; $fixture.MsiCode=3010
+            Test-ChromeSoftwareRun
+            If (@($calls | Where-Object {$_ -eq 'msi'}).Count -ne 2) { Throw 'Chrome busy retry or false-success recovery failed.' }
+            $fixture.WinGet=$false; $fixture.Choco=$false
+            $script:RunOptions.SoftwarePackages=@('googlechrome')
+            $fixture.Current=[version]'160.0.0.0'; Test-ChromeSoftwareRun
+            If ($calls -contains 'msi') { Throw 'A newer Chrome was downgraded.' }
+            $fixture.Current=$null; $fixture.Register=$false; Test-ChromeSoftwareRun 'could not be verified'
+            $fixture.MsiCode=1603; Test-ChromeSoftwareRun '1603'
+            $fixture.WinGet=$true; $fixture.Choco=$true; $fixture.WingetCode=0x8A150011
+            $script:RunOptions.SoftwarePackages=@('googlechrome','7zip')
+            $fixture.Signature='HashMismatch'; Test-ChromeSoftwareRun 'signature'
+            If ('msi' -in $calls -or '7zip.7zip' -notin $calls) { Throw 'Untrusted Chrome ran or interrupted other packages.' }
+            $fixture.Signature='Valid'; $fixture.Publisher='Other'; Test-ChromeSoftwareRun 'signature'
+            If ('msi' -in $calls) { Throw 'Unexpected Chrome publisher accepted.' }
+            $fixture.Arch='Other'; Test-ChromeSoftwareRun 'Unsupported Windows architecture'
+            $fixture.WingetCode=0x8A15003A; Test-ChromeSoftwareRun 'blocked by policy'
+            If (($calls -join ',') -ne 'Google.Chrome,7zip.7zip') { Throw 'Policy-blocked Chrome retried.' }
+            $fixture.WingetCode=0x8A15010F; Test-ChromeSoftwareRun 'blocked by policy'
+            $fixture.WingetCode=3010; Test-ChromeSoftwareRun 'requires a restart'
+            If (($calls -join ',') -ne 'Google.Chrome,7zip.7zip') { Throw 'Chrome retried before the required restart.' }
+            $fixture.WingetCode=1; $fixture.ChocoCode=0; $fixture.Current=[version]'159.0.8154.59'
+            Test-ChromeSoftwareRun
+            If (($calls -join ',') -ne 'Google.Chrome,choco,7zip.7zip') { Throw 'Existing Chrome Chocolatey fallback changed.' }
+        } Finally { $script:RunOptions=$options }
     }
     $driverDevices = @(
         @{ Device='Test network device'; HardwareIds=@('PCI\TEST_NET'); CompatibleIds=@('PCI\TEST_CLASS') }

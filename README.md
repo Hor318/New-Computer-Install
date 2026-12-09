@@ -8,7 +8,7 @@ _______________
 _______________
 ## How do I run this?
 
-### Version 2.0.3
+### Version 2.0.4
 
 - Double-click `New Computer Install.exe` to run the complete original workflow.
 - Double-click `New Computer Install GUI.bat` to download the current GitHub release and launch its selectable GUI (dark mode by default; light mode is available in the header).
@@ -34,7 +34,7 @@ It's easy! Either download the .ps1 file, right click, and run with powershell (
 
 The compiled installer requests administrator access at launch. When you open the GUI directly from the PowerShell source, it requests elevation when starting an operation. Each operation writes its own timestamped transcript in `C:\Windows\Temp`.
 
-The header shows **v2.0.3 by Hor318** and the first 12 characters of the running EXE or PS1's SHA-256. Each transcript records the full hash and path. Use **Open this run's log** beside the status message to open that operation's transcript, including after a failed run. The button becomes available when the file exists. The local launcher waits for the GUI and returns its exit code. Closing the GUI during an operation waits for that child. After several operations, the GUI returns the latest operation's result. The GUI and compiled EXE use the included project icon.
+The header shows **v2.0.4 by Hor318** and the first 12 characters of the running EXE or PS1's SHA-256. Each transcript records the full hash and path. Use **Open this run's log** beside the status message to open that operation's transcript, including after a failed run. The button becomes available when the file exists. The local launcher waits for the GUI and returns its exit code. Closing the GUI during an operation waits for that child. After several operations, the GUI returns the latest operation's result. The GUI and compiled EXE use the included project icon.
 
 The included build batch compiles the PowerShell script as a console-capable EXE so full-run and selected-run output remains visible.
 
@@ -51,6 +51,8 @@ Each selected action reports its own failures and the installer continues with t
 | HP / Hewlett-Packard | HP Support Assistant and its Visual C++ library dependency. HP does not offer Support Assistant for Windows on ARM. |
 
 The action requires internet access to the applicable package sources. Package or policy failures appear in the action summary and the remaining setup continues. Installing a manufacturer utility does not trigger a BIOS or firmware update.
+
+Chrome setup runs automatically when Google Chrome is selected. If WinGet rejects the catalog hash, setup downloads the current Chrome Enterprise MSI from Google for the native Windows architecture (x86, x64, or ARM64). It verifies the Google LLC signature and MSI product, installs silently, and checks the machine-wide browser version and web registrations. The same recovery is available when package managers are missing or report success without a usable machine installation. A missing Chrome or Adobe registration is reported individually, so the other application's new-profile defaults can still be provisioned.
 
 The common software step handles each optional GPU package separately. If AMD Adrenalin returns error 182, setup checks every detected AMD display adapter for a healthy device and a matching signed driver. When those checks pass, setup keeps the driver and logs that Adrenalin was skipped. An unverified driver or another package error appears in the action summary.
 
