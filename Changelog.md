@@ -3,6 +3,12 @@ _____________________
 ### Newly added features will be updated here. I have added the old versions to the best of my ability.
 
 ------------------------------------------------------------------
+##### Version: 2.0.5
+    - Adds Lenovo OneCLI driver discovery for unresolved devices on x64 Lenovo Windows servers. Checks Plug and Play again before the public Catalog fallback and skips desktop support utilities on servers.
+    - Finds server Catalog packages by device-specific PCI compatible IDs and validates Windows Server release labels against the installed build.
+    - Registers removable AdGuard extensions for Chrome and Edge and migrates the installer's previous force-list values for selected browsers.
+
+------------------------------------------------------------------
 ##### Version: 2.0.4
     - Recovers from Chrome catalog checksum mismatches using Google's current, publisher-verified Enterprise MSI for the native Windows architecture.
     - Verifies machine-wide Chrome and its web registrations, handles a busy Windows Installer with one retry, and reports restart-required results.

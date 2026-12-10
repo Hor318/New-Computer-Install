@@ -1,7 +1,7 @@
 @echo off
 setlocal EnableExtensions DisableDelayedExpansion
 set "NCI_BUILD_DIR=%~dp0"
-set "NCI_BUILD_VERSION=2.0.4"
+set "NCI_BUILD_VERSION=2.0.5"
 set "PSHOST=%SystemRoot%\System32\WindowsPowerShell\v1.0\powershell.exe"
 
 echo ============================================================

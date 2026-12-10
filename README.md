@@ -8,7 +8,7 @@ _______________
 _______________
 ## How do I run this?
 
-### Version 2.0.4
+### Version 2.0.5
 
 - Double-click `New Computer Install.exe` to run the complete original workflow.
 - Double-click `New Computer Install GUI.bat` to download the current GitHub release and launch its selectable GUI (dark mode by default; light mode is available in the header).
@@ -34,7 +34,7 @@ It's easy! Either download the .ps1 file, right click, and run with powershell (
 
 The compiled installer requests administrator access at launch. When you open the GUI directly from the PowerShell source, it requests elevation when starting an operation. Each operation writes its own timestamped transcript in `C:\Windows\Temp`.
 
-The header shows **v2.0.4 by Hor318** and the first 12 characters of the running EXE or PS1's SHA-256. Each transcript records the full hash and path. Use **Open this run's log** beside the status message to open that operation's transcript, including after a failed run. The button becomes available when the file exists. The local launcher waits for the GUI and returns its exit code. Closing the GUI during an operation waits for that child. After several operations, the GUI returns the latest operation's result. The GUI and compiled EXE use the included project icon.
+The header shows **v2.0.5 by Hor318** and the first 12 characters of the running EXE or PS1's SHA-256. Each transcript records the full hash and path. Use **Open this run's log** beside the status message to open that operation's transcript, including after a failed run. The button becomes available when the file exists. The local launcher waits for the GUI and returns its exit code. Closing the GUI during an operation waits for that child. After several operations, the GUI returns the latest operation's result. The GUI and compiled EXE use the included project icon.
 
 The included build batch compiles the PowerShell script as a console-capable EXE so full-run and selected-run output remains visible.
 
@@ -47,8 +47,10 @@ Each selected action reports its own failures and the installer continues with t
 | Hardware | Automatic install |
 | --- | --- |
 | Dell | Dell Command Update and its .NET Desktop Runtime. Setup recognizes an installed Universal edition. Windows on ARM uses Dell’s signed native 5.7.1 installer and both required runtime architectures. Dell determines model eligibility. |
-| Lenovo | Installs Lenovo Vantage from the Store or keeps the existing Commercial edition. Setup can register an existing Store-signed app for the setup account. It installs missing System Interface Foundation on Intel/AMD Windows and prefers the signed service setup bundled with the app. The Lenovo catalog supplies a fallback. Setup checks the Lenovo package family, gives Windows up to 30 seconds each for Store registration and service registration, and handles a paused or transitioning service. The transcript identifies the registered app and the running Windows service separately. |
+| Lenovo (desktop Windows) | Installs Lenovo Vantage from the Store or keeps the existing Commercial edition. Setup can register an existing Store-signed app for the setup account. It installs missing System Interface Foundation on Intel/AMD Windows and prefers the signed service setup bundled with the app. The Lenovo catalog supplies a fallback. Setup checks the Lenovo package family, gives Windows up to 30 seconds each for Store registration and service registration, and handles a paused or transitioning service. The transcript identifies the registered app and the running Windows service separately. |
 | HP / Hewlett-Packard | HP Support Assistant and its Visual C++ library dependency. HP does not offer Support Assistant for Windows on ARM. |
+
+On Windows Server, setup skips the desktop support utilities. The DeviceHealth action handles server driver discovery.
 
 The action requires internet access to the applicable package sources. Package or policy failures appear in the action summary and the remaining setup continues. Installing a manufacturer utility does not trigger a BIOS or firmware update.
 
@@ -60,7 +62,7 @@ The common software step handles each optional GPU package separately. If AMD Ad
 
 The News and Interests policy applies to supported Windows 10 editions. On desktop PCs, **Keep network adapters powered** only changes physical adapters that expose the power-off setting.
 
-**Repair devices and missing drivers** rescans the current PC, enables disabled devices, and attempts to restart devices reporting Code 43. It checks regular and optional Windows Update driver offers against hardware and compatible IDs. For unresolved devices, it automatically searches the Microsoft Update Catalog by hardware ID when the PC's update policies permit public driver downloads. It checks Windows release, architecture, SHA-256, and Microsoft driver signatures before asking Windows to install matching packages. The log records unresolved devices and their IDs. For offline or OEM-only hardware, you can also supply an extracted OEM driver folder containing INF files.
+**Repair devices and missing drivers** rescans the current PC, enables disabled devices, and attempts to restart devices reporting Code 43. It checks regular and optional Windows Update driver offers against hardware and compatible IDs. For unresolved devices, it automatically searches the Microsoft Update Catalog by hardware ID when the PC's update policies permit public driver downloads. It checks Windows release, architecture, SHA-256, and Microsoft driver signatures before asking Windows to install matching packages. On Windows Server it also searches by device-specific PCI compatible IDs and matches Server Catalog release labels against the installed Windows build. On x64 Lenovo servers with unresolved devices, setup first downloads a SHA-256-verified copy of Lenovo XClarity Essentials OneCLI and asks it to discover applicable drivers for the local machine and OS. It requests device drivers only. Managed update-source restrictions apply to both public fallbacks. Setup rechecks device status after the Lenovo pass and uses the Catalog for remaining devices. The log records unresolved devices and their IDs. For offline or OEM-only hardware, you can also supply an extracted OEM driver folder containing INF files.
 
 ```powershell
 & '.\New Computer Install.exe' -Actions DeviceHealth -DriverSource 'E:\OEM Drivers' -NoReboot
@@ -152,13 +154,13 @@ _______________
     - Turn off silent installation of Suggested Apps [User]
     - Turn on Num Lock at startup
     - Provision Chrome and Adobe Reader default associations for every new Windows profile
-    - Force-install AdGuard from the official stores in Chrome and Edge for all browser profiles
+    - Offer removable AdGuard extensions from the official Chrome and Edge stores for all browser profiles
     - Choose Full (default), Minimal, or Custom GUI/CLI presets
     - Run repair tools separately: DISM/SFC, Windows Update reset, network reset, and WinGet repair
     - Export a modern hardware and health report without legacy WMI or `Win32_Product`
     - Optionally disable Windows Copilot, Recall, Click to Do, Edge AI, and Notepad Rewrite policies, with a separate Copilot Appx removal choice
 
-Windows protects the current user's default-app choices with a signed UserChoice value. The installer therefore uses Microsoft's supported DISM provisioning path, which applies Chrome and Adobe defaults automatically to **new** Windows profiles without overriding an existing user's choice. AdGuard uses machine browser policy, so it applies to existing and future Chrome and Edge profiles.
+Windows protects the current user's default-app choices with a signed UserChoice value. The installer therefore uses Microsoft's supported DISM provisioning path, which applies Chrome and Adobe defaults automatically to **new** Windows profiles without overriding an existing user's choice. The AdGuard action registers the official store extension for each selected browser on desktops and servers. The browser may prompt each user to enable it. Users can disable or remove it in their profile. Rerunning the action migrates the exact force-list entries written by older versions. Separately enforced organization policies still apply.
 
 The Windows AI action is inspired by [zoicware/RemoveWindowsAI](https://github.com/zoicware/RemoveWindowsAI), but intentionally uses a small business-safe subset. It is disabled in both Full and Minimal presets. CoreAI/CBS packages, Defender components, system files, and scheduled tasks are preserved; only the explicitly named Copilot Appx packages can optionally be removed.
 

@@ -1,5 +1,5 @@
 ﻿<#===============================================================================================================================
-|Version: 2.0.4                                                                                                                |
+|Version: 2.0.5                                                                                                                |
 |By Aaron Horan                                                                                                                  |
 |Created 04.14.2020                                                                                                              |
 |Update 12.09.2026                                                                                                               |
@@ -26,7 +26,7 @@ Param (
 )
 
 $script:AppName = "Aar318's New Computer Install"
-$script:AppVersion = '2.0.4'
+$script:AppVersion = '2.0.5'
 $script:KoFiUrl = 'https://ko-fi.com/M4M81VBQPJ'
 $script:DonateUrl = 'https://streamelements.com/hor318/tip'
 $script:BackupRoot = Join-Path $env:TEMP 'New Computer Install\Backups'
@@ -772,6 +772,10 @@ Function Install-LenovoServices {
 }
 
 Function Install-OemSoftware {
+    If ((Get-CimInstance -ClassName Win32_OperatingSystem -ErrorAction Stop).ProductType -in @(2,3)) {
+        Write-Host "[$(timeStamp)] Skipping desktop manufacturer software on Windows Server. Server driver repair is available under DeviceHealth."
+        Return
+    }
     $maker = [string](Get-CimInstance -ClassName Win32_ComputerSystem -ErrorAction SilentlyContinue).Manufacturer
     If ([string]::IsNullOrWhiteSpace($maker)) { $maker = [string](Get-ItemProperty -LiteralPath 'HKLM:\HARDWARE\DESCRIPTION\System\BIOS' -ErrorAction Stop).SystemManufacturer }
     If ([string]::IsNullOrWhiteSpace($maker)) { Throw 'Windows could not identify the computer manufacturer.' }
@@ -1188,24 +1192,43 @@ Function Set-DefaultApplicationsForNewProfiles {
     If ($unavailable.Count) { Throw ($unavailable -join ' ') }
 }
 
+Function Get-AdGuardRegistration {
+    Param ([bool]$Chrome=$true,[bool]$Edge=$true)
+
+    $root = 'HKLM:\SOFTWARE'
+    If ([Environment]::Is64BitProcess) { $root += '\Wow6432Node' }
+    ForEach ($browser in 'Chrome','Edge') {
+        If ($browser -eq 'Chrome') {
+            If (!$Chrome) { Continue }
+            $vendor = 'Google\Chrome'
+            $id = 'bgnkhhnnamicmpeenaelnjfhikgbkllg'
+            $url = 'https://clients2.google.com/service/update2/crx'
+        } Else {
+            If (!$Edge) { Continue }
+            $vendor = 'Microsoft\Edge'
+            $id = 'pdffkfellgipmhklpdmokmckkkfcopbh'
+            $url = 'https://edge.microsoft.com/extensionwebstorebase/v1/crx'
+        }
+        [pscustomobject]@{
+            Browser=$browser; Path="$root\$vendor\Extensions\$id"; Url=$url
+            Policy="HKLM:\SOFTWARE\Policies\$vendor\ExtensionInstallForcelist"; LegacyValue="$id;$url"
+        }
+    }
+}
+
 Function Install-AdGuardBrowserPolicies {
     Param ([bool]$Chrome=$true,[bool]$Edge=$true)
 
-    If ($Chrome) {
-        $chromePolicy = 'HKLM:\SOFTWARE\Policies\Google\Chrome\ExtensionInstallForcelist'
-        Initialize-RegistryKey $chromePolicy
-        $existing = (Get-ItemProperty -LiteralPath $chromePolicy -Name '318' -ErrorAction SilentlyContinue).'318'
-        If ($existing -and ($existing -split ';')[0] -ne 'bgnkhhnnamicmpeenaelnjfhikgbkllg') { Throw "Browser policy entry 318 already belongs to another extension." }
-        New-ItemProperty -Path $chromePolicy -Name '318' -PropertyType String -Value 'bgnkhhnnamicmpeenaelnjfhikgbkllg;https://clients2.google.com/service/update2/crx' -Force | Out-Null
-        Write-Host "[$(timeStamp)] AdGuard policy configured for every Chrome profile." -ForegroundColor Gray
-    }
-    If ($Edge) {
-        $edgePolicy = 'HKLM:\SOFTWARE\Policies\Microsoft\Edge\ExtensionInstallForcelist'
-        Initialize-RegistryKey $edgePolicy
-        $existing = (Get-ItemProperty -LiteralPath $edgePolicy -Name '318' -ErrorAction SilentlyContinue).'318'
-        If ($existing -and ($existing -split ';')[0] -ne 'pdffkfellgipmhklpdmokmckkkfcopbh') { Throw "Browser policy entry 318 already belongs to another extension." }
-        New-ItemProperty -Path $edgePolicy -Name '318' -PropertyType String -Value 'pdffkfellgipmhklpdmokmckkkfcopbh;https://edge.microsoft.com/extensionwebstorebase/v1/crx' -Force | Out-Null
-        Write-Host "[$(timeStamp)] AdGuard policy configured for every Edge profile." -ForegroundColor Gray
+    ForEach ($entry in Get-AdGuardRegistration $Chrome $Edge) {
+        $current = (Get-ItemProperty -LiteralPath $entry.Path -ErrorAction SilentlyContinue).update_url
+        If ($current -and $current -ne $entry.Url) { Throw "An existing $($entry.Browser) AdGuard registration uses a different store URL." }
+        Initialize-RegistryKey $entry.Path
+        New-ItemProperty -Path $entry.Path -Name update_url -PropertyType String -Value $entry.Url -Force -ErrorAction Stop | Out-Null
+        $legacy = (Get-ItemProperty -LiteralPath $entry.Policy -ErrorAction SilentlyContinue).'318'
+        If ($legacy -ceq $entry.LegacyValue) {
+            Remove-ItemProperty -LiteralPath $entry.Policy -Name '318' -ErrorAction Stop
+        }
+        Write-Host "[$(timeStamp)] Registered removable AdGuard for $($entry.Browser). The browser may ask each user to enable it." -ForegroundColor Gray
     }
 }
 
@@ -1498,9 +1521,65 @@ Function Test-DriverCatalogAccess {
     Return ($au.UseWUServer -ne 1 -or ($au.UseUpdateClassPolicySource -eq 1 -and $groupPolicy.SetPolicyDrivenUpdateSourceForDriverUpdates -eq 0))
 }
 
+Function Invoke-LenovoServerDriverRepair {
+    $os = Get-CimInstance -ClassName Win32_OperatingSystem -ErrorAction Stop
+    If ($os.ProductType -notin @(2,3)) { Return $false }
+    $system = Get-CimInstance -ClassName Win32_ComputerSystem -ErrorAction Stop
+    If ($system.Manufacturer -notmatch '^\s*Lenovo(?: Group (?:Ltd\.?|Limited))?\s*$' -or
+        [Runtime.InteropServices.RuntimeInformation]::OSArchitecture.ToString() -ne 'X64') { Return $false }
+    If (!(Test-DriverCatalogAccess)) {
+        Write-Host "[$(timeStamp)] Managed update settings restrict public server driver downloads."
+        Return $false
+    }
+    Write-Host "[$(timeStamp)] Checking Lenovo server drivers for [$($system.Model)] on [$($os.Caption)]." -ForegroundColor Cyan
+    $folder = [IO.Directory]::CreateDirectory((Join-Path ([IO.Path]::GetTempPath()) ('NCI-OneCLI-' + [guid]::NewGuid().ToString('N'))))
+    Try {
+        $zip = Join-Path $folder.FullName 'OneCLI.zip'
+        $toolDir = Join-Path $folder.FullName 'tool'
+        $packages = [IO.Directory]::CreateDirectory((Join-Path $folder.FullName 'packages'))
+        $uri = 'https://download.lenovo.com/servers/mig/2025/11/10/63602/lnvgy_utl_lxce_onecli01s-5.4.0_windows_indiv.zip'
+        Invoke-WebRequest -UseBasicParsing -Uri $uri -OutFile $zip -MaximumRedirection 0 -TimeoutSec 300 -ErrorAction Stop
+        If ((Get-FileHash -LiteralPath $zip -Algorithm SHA256 -ErrorAction Stop).Hash -ne 'DAE6DC8734E81F5F2B8C8F7AC7E84D8428AA42420E1D56C04FE5825AC9FE7287') {
+            Throw 'Lenovo OneCLI download failed SHA-256 verification.'
+        }
+        Expand-Archive -LiteralPath $zip -DestinationPath $toolDir -ErrorAction Stop
+        $cli = @(Get-ChildItem -LiteralPath $toolDir -File -Filter OneCli.exe -Recurse -ErrorAction Stop)
+        If ($cli.Count -ne 1) { Throw 'Expected one OneCLI executable in the verified Lenovo archive.' }
+        Push-Location -LiteralPath $cli[0].DirectoryName
+        Try {
+            # OneCLI inventories the local machine and OS. Its default package type also includes firmware.
+            & $cli[0].FullName update --scope latest --type dd --checkdevice --quiet --dir $packages.FullName --output $folder.FullName | Out-Host
+            $code = $LASTEXITCODE
+        } Finally { Pop-Location }
+        If ($code -eq 3010) { Return $true }
+        If ($code -in @(82,89,104,110)) { Write-Host "[$(timeStamp)] Lenovo offered no newer applicable driver (OneCLI $code)." }
+        ElseIf ($code -ne 0) { Throw "Lenovo OneCLI driver update exited with code $code." }
+        Return $false
+    } Finally {
+        Remove-Item -LiteralPath $folder.FullName -Recurse -Force -ErrorAction SilentlyContinue
+    }
+}
+
+Function Get-DriverCatalogIds {
+    Param ($Device)
+    # Keep subsystem IDs first and also search device-specific PCI compatible IDs. Class-only IDs are too broad.
+    @($Device.HardwareIds) + @($Device.CompatibleIds | Where-Object { $_ -match '^PCI\\VEN_[0-9A-F]{4}&DEV_[0-9A-F]{4}$' }) |
+        Where-Object { $_ -match '^[a-z0-9]{2,16}\\[a-z0-9_.&{}#:+\-]{2,145}$' } | Select-Object -Unique
+}
+
 Function Test-DriverCatalogProduct {
     Param ([string]$Products,[string]$Family,[string]$Release)
 
+    If ($Family -eq 'Windows Server') {
+        # Catalog uses both marketed years and release tags. Compare the minimum supported Windows build.
+        $builds = @{'2016'=14393;'2019'=17763;'2022'=20348;'2025'=26100;'21H2'=20348;'23H2'=25398;'24H2'=26100}
+        ForEach ($label in ($Products -split '(?i)(?=(?:Microsoft Server operating system|Windows\s))')) {
+            If ($label -notmatch '^(?:Windows\s+(?:-\s*)?Server|Microsoft Server operating system)[,\s-]*(?:version\s+)?(?<release>20\d{2}|\d{2}H[12])\b(?<later>\s+and\s+later)?') { Continue }
+            $minimum = $builds[$Matches.release]
+            If ($minimum -and ([int]$Release -eq $minimum -or ($Matches.later -and [int]$Release -gt $minimum))) { Return $true }
+        }
+        Return $false
+    }
     ForEach ($product in ($Products -split '(?i)(?=Windows\s+(?:10|11|Server|- Client))')) {
         If ($product -notlike "$Family*" -and
             !($Family -ne 'Windows Server' -and ($product -like 'Windows - Client*' -or
@@ -1568,7 +1647,11 @@ Function Install-DriverCatalogDownload {
         Invoke-WebRequest -Uri $Download.Uri -OutFile $archive -UseBasicParsing -MaximumRedirection 0 -TimeoutSec 120 -ErrorAction Stop
         If ((Get-FileHash -LiteralPath $archive -Algorithm SHA256 -ErrorAction Stop).Hash -ne $Download.Hash) { Throw 'Microsoft Update Catalog SHA-256 mismatch.' }
         $null = New-Item -ItemType Directory -Path $expanded -ErrorAction Stop
-        & "$env:SystemRoot\System32\tar.exe" -xf $archive -C $expanded
+        If ([IO.File]::Exists("$env:SystemRoot\System32\tar.exe")) {
+            & "$env:SystemRoot\System32\tar.exe" -xf $archive -C $expanded
+        } Else {
+            & "$env:SystemRoot\System32\expand.exe" $archive '-F:*' $expanded | Out-Host
+        }
         If ($LASTEXITCODE -ne 0) { Throw "CAB extraction exited with code $LASTEXITCODE." }
 
         ForEach ($inf in Get-ChildItem -LiteralPath $expanded -Filter '*.inf' -File -Recurse -ErrorAction Stop) {
@@ -1607,15 +1690,17 @@ Function Invoke-DriverCatalogRepair {
     $os = Get-ItemProperty -LiteralPath 'HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion' -ErrorAction Stop
     $family = If ($os.InstallationType -like 'Server*') { 'Windows Server' }
         ElseIf ([int]$os.CurrentBuild -ge 22000) { 'Windows 11' } Else { 'Windows 10' }
+    $release = If ($family -eq 'Windows Server') { $os.CurrentBuild } Else { $os.DisplayVersion }
     $architecture = [Runtime.InteropServices.RuntimeInformation]::OSArchitecture.ToString()
     If ($architecture -eq 'X64') { $architecture = 'AMD64' }
     $base = 'https://www.catalog.update.microsoft.com'
     $headers = @{'Accept-Language'='en-US'}
     [Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12
     $remaining = $Devices
+    $searchResults = @{}
     ForEach ($device in $Devices) {
         If ($device.InstanceId -notin $remaining.InstanceId) { Continue }
-        $ids = @($device.HardwareIds | Where-Object { $_ -match '^[a-z0-9]{2,16}\\[a-z0-9_.&{}#:+\-]{2,145}$' } | Select-Object -Unique)
+        $ids = @(Get-DriverCatalogIds $device)
         If (!$ids.Count) { Continue }
         Write-Host "[$(timeStamp)] Searching Microsoft Update Catalog for [$($device.Device)]." -ForegroundColor Gray
         $checked = @{}
@@ -1623,11 +1708,20 @@ Function Invoke-DriverCatalogRepair {
         $downloads = 0
         $queries = @(@($ids[0],$ids[-1]) + $ids | Select-Object -Unique -First 4)
         :deviceSearch ForEach ($id in $queries) {
-            $query = [uri]::EscapeDataString($id)
-            $page = Invoke-WebRequest -Uri "$base/Search.aspx?q=$query" -Headers $headers -UseBasicParsing -MaximumRedirection 0 -TimeoutSec 15 -ErrorAction Stop
-            $rows = Get-DriverCatalogRows -Html $page.Content | Where-Object {
-                Test-DriverCatalogProduct $_.Products $family $os.DisplayVersion
-            } | Sort-Object Version -Descending
+            $search = If ($family -eq 'Windows Server') { "$id Server" } Else { $id }
+            $query = [uri]::EscapeDataString($search)
+            If (!$searchResults.ContainsKey($search)) {
+                Try {
+                    $page = Invoke-WebRequest -Uri "$base/Search.aspx?q=$query" -Headers $headers -UseBasicParsing -MaximumRedirection 0 -TimeoutSec 15 -ErrorAction Stop
+                    $searchResults[$search] = @(Get-DriverCatalogRows -Html $page.Content | Where-Object {
+                        Test-DriverCatalogProduct $_.Products $family $release
+                    } | Sort-Object Version -Descending)
+                } Catch {
+                    Write-Warning "[$(timeStamp)] Catalog search failed for [$search]: $($_.Exception.Message.Trim())"
+                    Continue
+                }
+            }
+            $rows = $searchResults[$search]
             ForEach ($row in $rows) {
                 If ($checked.ContainsKey($row.Id)) { Continue }
                 $checked[$row.Id] = $true
@@ -1790,6 +1884,16 @@ Function PnPDevices {
     $remaining = @(GetDriverHealth)
     $rebootRequired = $rebootRequired -or $script:DriverRebootPending
     $unresolved = @($remaining | Where-Object ErrorCode -In $driverProblemCodes)
+    If ($unresolved.Count -and !$rebootRequired -and 14 -notin $remaining.ErrorCode) {
+        $priorCount = $unresolved.Count
+        Try { $rebootRequired = Invoke-LenovoServerDriverRepair }
+        Catch { $driverFailures.Add("Lenovo server drivers: $($_.Exception.Message.Trim())"); Write-Warning $driverFailures[$driverFailures.Count - 1] }
+        $remaining = @(GetDriverHealth)
+        $unresolved = @($remaining | Where-Object ErrorCode -In $driverProblemCodes)
+        If ($unresolved.Count -lt $priorCount) {
+            Write-Host "[$(timeStamp)] Driver problems after the server repair pass: $($unresolved.Count) (previously $priorCount)."
+        }
+    }
     If ($unresolved.Count -and !$rebootRequired -and 14 -notin $remaining.ErrorCode) {
         Try { $rebootRequired = Invoke-DriverCatalogRepair -Devices $unresolved }
         Catch { $driverFailures.Add("Microsoft Update Catalog: $($_.Exception.Message.Trim())") }
@@ -2812,8 +2916,11 @@ Function Get-ActionState {
             }
             'AdGuard' {
                 $checks=@()
-                If($script:RunOptions.InstallAdGuardChrome){$checks += ((Get-ItemProperty 'HKLM:\SOFTWARE\Policies\Google\Chrome\ExtensionInstallForcelist' -Name 318 -ErrorAction SilentlyContinue).'318' -like 'bgnkhhnnamicmpeenaelnjfhikgbkllg;*')}
-                If($script:RunOptions.InstallAdGuardEdge){$checks += ((Get-ItemProperty 'HKLM:\SOFTWARE\Policies\Microsoft\Edge\ExtensionInstallForcelist' -Name 318 -ErrorAction SilentlyContinue).'318' -like 'pdffkfellgipmhklpdmokmckkkfcopbh;*')}
+                ForEach ($entry in Get-AdGuardRegistration $script:RunOptions.InstallAdGuardChrome $script:RunOptions.InstallAdGuardEdge) {
+                    $url = (Get-ItemProperty -LiteralPath $entry.Path -ErrorAction SilentlyContinue).update_url
+                    $old = (Get-ItemProperty -LiteralPath $entry.Policy -ErrorAction SilentlyContinue).'318'
+                    $checks += ($url -eq $entry.Url -and $old -cne $entry.LegacyValue)
+                }
                 If(@($checks).Count -eq 0){Return 'Check on run'}
                 $applied=@($checks|Where-Object {$_}).Count
                 If($applied -eq $checks.Count){Return 'Applied'}
@@ -2887,7 +2994,7 @@ Function Get-ActionCatalog {
         New-InstallerAction 'Software' 'BaseSoftware' 'Install / update common software' 'Installs common applications through WinGet first, with Chocolatey fallback. Java uses Eclipse Temurin, a free OpenJDK Java runtime.' $false { ChocoSoftware -Packages @($script:RunOptions.SoftwarePackages) -IncludeGpuDrivers ([bool]$script:RunOptions.InstallGpuDrivers) }
         New-InstallerAction 'Software' 'OemSoftware' 'Install manufacturer support software' 'Detects Dell, Lenovo, or HP hardware and installs its update utility and prerequisites.' $false { Install-OemSoftware }
         New-InstallerAction 'Software' 'DefaultApps' 'Provision Chrome and Adobe defaults' 'Sets Chrome for web links and Adobe Reader for PDF files for every new Windows profile.' $true { Set-DefaultApplicationsForNewProfiles -Chrome ([bool]$script:RunOptions.SetChromeDefault) -AdobePdf ([bool]$script:RunOptions.SetAdobePdfDefault) }
-        New-InstallerAction 'Software' 'AdGuard' 'Install AdGuard for Chrome and Edge' 'Uses machine browser policies so AdGuard installs for current and future browser profiles.' $true { Install-AdGuardBrowserPolicies -Chrome ([bool]$script:RunOptions.InstallAdGuardChrome) -Edge ([bool]$script:RunOptions.InstallAdGuardEdge) }
+        New-InstallerAction 'Software' 'AdGuard' 'Install AdGuard for Chrome and Edge' 'Offers AdGuard to current and future profiles. Each user can disable or remove it.' $true { Install-AdGuardBrowserPolicies -Chrome ([bool]$script:RunOptions.InstallAdGuardChrome) -Edge ([bool]$script:RunOptions.InstallAdGuardEdge) }
         New-InstallerAction 'Software' 'WindowsUpdates' 'Install Windows and driver updates' 'Runs PSWindowsUpdate and checks the configured Windows Update source for drivers.' $false { WindowUpdatesInstall }
         New-InstallerAction 'Software' 'PhotoViewer' 'Restore classic Windows Photo Viewer' 'Registers classic Photo Viewer and common image associations.' $false { WindowsPhotoViewer -Restore Enable }
         New-InstallerAction 'Software' 'RemoveBloatware' 'Remove bundled bloatware' 'Safely targets known consumer and promotional Store apps instead of removing unknown Windows components.' $false { RemoveBloatware }
@@ -2967,8 +3074,10 @@ Function Get-RegistryBackupSpecs {
     @{
         OEMInfo = @(New-RegistrySpec 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\OEMInformation' @('Logo','Manufacturer','SupportPhone','SupportURL'))
         AdGuard = @(
-            New-RegistrySpec 'HKLM:\SOFTWARE\Policies\Google\Chrome\ExtensionInstallForcelist' @('318')
-            New-RegistrySpec 'HKLM:\SOFTWARE\Policies\Microsoft\Edge\ExtensionInstallForcelist' @('318')
+            ForEach ($entry in Get-AdGuardRegistration) {
+                New-RegistrySpec $entry.Path @('update_url')
+                New-RegistrySpec $entry.Policy @('318')
+            }
         )
         TimeZone = @(New-RegistrySpec 'HKLM:\SYSTEM\CurrentControlSet\Services\W32Time\Parameters' @('NtpServer','Type'))
         IPv6 = @(New-RegistrySpec 'HKLM:\SYSTEM\CurrentControlSet\Services\Tcpip6\Parameters' @('DisabledComponents'))
@@ -3974,13 +4083,16 @@ If ($SelfTest) {
             $values[$Path][$Name] = $Value
         }
         Function Set-ItemProperty { Param($Path,$Name,$Type,$Value) New-ItemProperty $Path $Name $Type $Value }
-        Function Remove-ItemProperty { Param($Path,$Name,$ErrorAction) New-ItemProperty $Path $Name String $null }
+        Function Remove-ItemProperty { Param([Alias('LiteralPath')]$Path,$Name,$ErrorAction) New-ItemProperty $Path $Name String $null }
         Function Get-ItemProperty { Param([Alias('LiteralPath')]$Path,$Name,$ErrorAction) Return $values[$Path] }
         Function Get-CimInstance { Return @{ ProductType=1 } }
         Function Test-NewsAndInterestsPolicy { Return $true }
         $ids = 'OEMInfo','AdGuard','IPv6','FastStartup','LongPaths','AppSuggestions','StartSuggestions','StoreAutoDownload','AutoArrange','VerboseStatus','LoginAnimation','NewsTaskbar','MeetNow','UpdateHours','LockNetwork','LockShutdown','CEIP','PrivacyAdvertisingId','PrivacyActivityHistory','PrivacyTailoredExperiences','PrivacyDeliveryOptimization','PrivacyLocation','AppsSmartScreen','ControlPanelView','SeparateExplorer','NumLock','ExplorerThisPC','FileExtensions','PeopleTaskbar','TaskView','ThisPCDesktop','InkWorkspace','DefaultPrinter','SilentApps','StorageSense'
         ForEach ($action in @(Resolve-ActionSelection $catalog $ids)) {
             $values.Clear()
+            If ($action.Id -eq 'AdGuard') {
+                ForEach ($entry in Get-AdGuardRegistration) { $values[$entry.Policy] = @{'318'=$entry.LegacyValue} }
+            }
             & $action.Command 6>$null | Out-Null
             ForEach ($spec in $backupSpecs[$action.Id]) {
                 ForEach ($name in $spec.Names) {
@@ -3994,9 +4106,14 @@ If ($SelfTest) {
         $values[$policy] = @{ HiberbootEnabled=1 }
         Try { DisableFastStartup 6>$null; Throw 'Expected Fast Startup policy conflict.' }
         Catch { If ($_.Exception.Message -notlike '*policy requires Fast Startup*') { Throw } }
-        $values['HKLM:\SOFTWARE\Policies\Google\Chrome\ExtensionInstallForcelist'] = @{'318'='other-extension;store'}
-        Try { Install-AdGuardBrowserPolicies; Throw 'Expected extension policy conflict.' }
-        Catch { If ($_.Exception.Message -notlike '*already belongs*') { Throw } }
+        $chrome = Get-AdGuardRegistration $true $false
+        $edge = Get-AdGuardRegistration $false $true
+        $values.Clear()
+        $values[$chrome.Policy] = @{'318'='other-extension;store'}
+        Install-AdGuardBrowserPolicies $true $false 6>$null
+        Install-AdGuardBrowserPolicies $true $false 6>$null
+        If ($values[$chrome.Policy].'318' -ne 'other-extension;store' -or $values.ContainsKey($edge.Path) -or
+            $values[$chrome.Path].update_url -ne $chrome.Url) { Throw 'Selective removable extension registration failed.' }
     }
     & {
         $adapters = @(@{ Status='Up'; InterfaceIndex=1 },@{ Status='Up'; InterfaceIndex=2 })
@@ -4077,6 +4194,36 @@ If ($SelfTest) {
             $key.Data=1
             Restore-SettingsBackup -Path $backupFile -ActionIds LongPaths 6>$null
             If ($key.Data -ne 0) { Throw 'Schema 1 restore failed.' }
+        } Finally { $script:BackupRoot=$previousRoot; $folder.Delete($true) }
+    }
+    & {
+        $folder=[IO.Directory]::CreateDirectory((Join-Path ([IO.Path]::GetTempPath()) ('NCI-extension-test-'+[guid]::NewGuid().ToString('N'))))
+        $previousRoot=$script:BackupRoot
+        Try {
+            $script:BackupRoot=$folder.FullName
+            $store=@{}
+            Function Get-Item { Param($LiteralPath,$ErrorAction)
+                $key=[pscustomobject]@{ Data=$store[$LiteralPath] }
+                $key | Add-Member ScriptMethod GetValueNames { If ($this.Data) { $this.Data.Keys } }
+                $key | Add-Member ScriptMethod GetValue { Param($name) $this.Data[$name] }
+                $key | Add-Member ScriptMethod GetValueKind { [Microsoft.Win32.RegistryValueKind]::String }
+                $key
+            }
+            Function Test-Path { Param($LiteralPath,$PathType,$Path) If ($LiteralPath -like 'HKLM:*') { Return $store.ContainsKey($LiteralPath) }; Microsoft.PowerShell.Management\Test-Path @PSBoundParameters }
+            Function Initialize-RegistryKey { Param($Path) If (!$store.ContainsKey($Path)) { $store[$Path]=@{} } }
+            Function New-ItemProperty { Param($Path,$Name,$PropertyType,$Value,[switch]$Force,$ErrorAction) $store[$Path][$Name]=$Value }
+            Function Remove-ItemProperty { Param($LiteralPath,$Name,[switch]$Force,$ErrorAction) $store[$LiteralPath].Remove($Name) }
+            Function Get-ItemProperty { Param($LiteralPath,$ErrorAction) $store[$LiteralPath] }
+            $chrome=Get-AdGuardRegistration $true $false
+            $edge=Get-AdGuardRegistration $false $true
+            $store[$chrome.Policy]=@{'318'=$chrome.LegacyValue;'2'='managed'}
+            $null=New-SettingsBackup -ActionIds AdGuard 6>$null
+            $backup=Get-LatestBackup
+            Install-AdGuardBrowserPolicies 6>$null
+            If ($store[$chrome.Policy].ContainsKey('318') -or $store[$edge.Path].update_url -ne $edge.Url) { Throw 'AdGuard migration failed.' }
+            Restore-SettingsBackup -Path $backup -ActionIds AdGuard 6>$null
+            If ($store[$chrome.Policy].'318' -ne $chrome.LegacyValue -or $store[$chrome.Policy].'2' -ne 'managed' -or
+                $store[$chrome.Path].ContainsKey('update_url') -or $store[$edge.Path].ContainsKey('update_url')) { Throw 'AdGuard migration restore failed.' }
         } Finally { $script:BackupRoot=$previousRoot; $folder.Delete($true) }
     }
     & {
@@ -4450,6 +4597,53 @@ downloadInformation[0].files[2].url = 'https://download.windowsupdate.com/test.c
     $catalogDownloads = @(Get-DriverCatalogDownloads -Html $catalogFixture -UpdateId $fixtureId)
     If ($catalogDownloads.Count -ne 1 -or $catalogDownloads[0].Uri.Scheme -ne 'https' -or $catalogDownloads[0].Hash -ne ('0' * 64)) {
         Throw 'Driver Catalog download validation self-test failed.'
+    }
+    $raid = [pscustomobject]@{ Device='RAID Controller'; InstanceId='PCI\FIXTURE'; ErrorCode=28
+        HardwareIds=@('PCI\VEN_8086&DEV_282F&SUBSYS_01161D49')
+        CompatibleIds=@('PCI\VEN_8086&DEV_282F','PCI\VEN_8086','PCI\CC_0104') }
+    If ((@(Get-DriverCatalogIds $raid) -join ',') -ne 'PCI\VEN_8086&DEV_282F&SUBSYS_01161D49,PCI\VEN_8086&DEV_282F') { Throw 'Server PCI matching failed.' }
+    If (!(Test-DriverCatalogProduct 'Windows - Server, version 21H2 and later, Servicing Drivers' 'Windows Server' '26100') -or
+        (Test-DriverCatalogProduct 'Windows Server 2025' 'Windows Server' '20348') -or
+        (Test-DriverCatalogProduct 'Windows Server 2022, Windows 11 Client, version 24H2 and later' 'Windows Server' '26100')) { Throw 'Server Catalog release filtering failed.' }
+    & {
+        $fixture = @{ ProductType=1; Manufacturer='Lenovo'; Allow=$false; Downloads=0 }
+        Function Get-CimInstance { [pscustomobject]$fixture }
+        Function Test-DriverCatalogAccess { $fixture.Allow }
+        Function Invoke-WebRequest { $fixture.Downloads++; Throw 'Offline fixture' }
+        ForEach ($role in 1,2,3) {
+            $fixture.ProductType=$role
+            $fixture.Manufacturer='Other'
+            If (Invoke-LenovoServerDriverRepair) { Throw 'Unexpected reboot.' }
+            $fixture.Manufacturer='Lenovo'
+            If (Invoke-LenovoServerDriverRepair 6>$null) { Throw 'Unexpected reboot.' }
+        }
+        If ($fixture.Downloads) { Throw 'Driver source was contacted for an ineligible machine or restricted network.' }
+        If ([Runtime.InteropServices.RuntimeInformation]::OSArchitecture.ToString() -eq 'X64') {
+            $fixture.Allow=$true
+            Try { $null=Invoke-LenovoServerDriverRepair 6>$null; Throw 'Expected Lenovo download to fail.' }
+            Catch { If ($_.Exception.Message -ne 'Offline fixture') { Throw } }
+            If ($fixture.Downloads -ne 1) { Throw 'Lenovo driver discovery did not run on the server.' }
+        }
+        Function Initialize-WinGet { Throw 'Desktop utility requested on server.' }
+        Install-OemSoftware 6>$null
+    }
+    & {
+        $fixture = @{ Repaired=$false; CatalogCalls=0; OemFails=$true; NeedsRestart=$false }
+        Function GetDriverHealth { If (!$fixture.Repaired) { $raid } }
+        Function Out-Host { process {} }
+        Function pnputil.exe { $global:LASTEXITCODE=0 }
+        Function InstallMissingDrivers { Return $false }
+        Function Invoke-LenovoServerDriverRepair {
+            If ($fixture.OemFails) { Throw 'Lenovo unavailable.' }
+            $fixture.Repaired=$true
+            Return $fixture.NeedsRestart
+        }
+        Function Invoke-DriverCatalogRepair { $fixture.CatalogCalls++; $fixture.Repaired=$true; Return $false }
+        PnPDevices *> $null
+        If (!$fixture.Repaired -or $fixture.CatalogCalls -ne 1) { Throw 'Server Catalog fallback failed.' }
+        $fixture.Repaired=$false; $fixture.OemFails=$false
+        PnPDevices *> $null
+        If (!$fixture.Repaired -or $fixture.CatalogCalls -ne 1) { Throw 'OEM repair was not verified before Catalog discovery.' }
     }
     If ((Test-DriverCatalogProduct 'Windows 11 Client, version 25H2 and later' 'Windows 11' '24H2') -or
         !(Test-DriverCatalogProduct 'Windows 11 Client, version 24H2 and later' 'Windows 11' '25H2')) {
