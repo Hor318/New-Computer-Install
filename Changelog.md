@@ -3,6 +3,30 @@ _____________________
 ### Newly added features will be updated here. I have added the old versions to the best of my ability.
 
 ------------------------------------------------------------------
+##### Version: 2.1.0
+    - Configures and verifies both per-user classic menu entries on Windows 11. Reports partial configuration, preserves custom registrations, and backs up both entries. Older backups restore only the original entry.
+    - Restarts Explorer once in Full and Minimal. Reports unsupported Widgets, classic menu and News and Interests actions as skipped.
+    - Rejects quoted JSON booleans and limits temporary settings cleanup to generated run-option filenames.
+    - Excludes failed actions from partial backup data, rejects restores without matching actions, and clears stale imported selections after a successful GUI backup.
+    - Requires a successful settings backup for optional AI policies and reports Appx inventory failures during Copilot removal.
+    - Includes hidden files in the Chocolatey archive before uninstall.
+    - Rejects blank action lists, conflicting run modes and invalid settings files. Preserves trailing backslashes in paths during elevation.
+    - Keeps empty backups from replacing usable ones and rejects restores with no matching settings.
+    - Reports partially applied settings, checks remaining Copilot packages and corrects server verbose status. Weather and diagnostics alone skip the daily restore point and reboot prompt.
+    - Finds Windows PowerShell modules when launched from PowerShell 7 and reports failed WinGet version checks.
+    - Fixes repair panel sizing, prerequisite controls and backup error messages.
+
+------------------------------------------------------------------
+##### Version: 2.0.6
+    - Activates the selected power plan first, then sets plugged-in lid close to Do nothing on devices with a lid switch. Includes AC lid backup and restore, verification, and policy conflict reporting.
+    - Preserves IPv4 and IPv6 DNS settings on each adapter, including DHCP and policy. Public DNS choices fill empty, backed-up IPv4 interfaces only.
+    - Prioritizes OEM PCI subsystem IDs for server RAID discovery and can stage matching signed drivers from Drivers\Storage beside the installer.
+    - Condenses Lenovo OneCLI scan animation to one updating console line and one transcript result. Vendor diagnostics and exit codes remain visible.
+    - Checks the Microsoft Update Catalog first for a single unresolved server PCI device, with Lenovo fallback. Multi-device Lenovo repairs keep the OEM-first order. Driver sources are rechecked against live device state.
+    - Skips client-only actions on servers and Explorer-dependent actions on Server Core. Avoids cross-session Explorer restarts and forced enable/restart of server storage controllers.
+    - Lists the elapsed time and outcome for each action. Skipped actions are counted separately and excluded from automatic backups.
+
+------------------------------------------------------------------
 ##### Version: 2.0.5
     - Adds Lenovo OneCLI driver discovery for unresolved devices on x64 Lenovo Windows servers. Checks Plug and Play again before the public Catalog fallback and skips desktop support utilities on servers.
     - Finds server Catalog packages by device-specific PCI compatible IDs and validates Windows Server release labels against the installed build.

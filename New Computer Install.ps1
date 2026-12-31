@@ -1,8 +1,8 @@
 ﻿<#===============================================================================================================================
-|Version: 2.0.5                                                                                                                |
+|Version: 2.1.0                                                                                                                |
 |By Aaron Horan                                                                                                                  |
 |Created 04.14.2020                                                                                                              |
-|Update 12.09.2026                                                                                                               |
+|Update 12.30.2026                                                                                                               |
 ================================================================================================================================#>
 
 #Requires -Version 5.0
@@ -25,8 +25,11 @@ Param (
     [ValidatePattern('\A[0-9]{4}-[0-9]{2}-[0-9]{2}_[0-9]{2}\.[0-9]{2}\.[0-9]{2}-[a-f0-9]{32}\z')][string]$RunLogId
 )
 
+# PS2EXE hosts Windows PowerShell even when launched from PowerShell 7.
+If (!$PSCommandPath) { $env:PSModulePath = "$PSHOME\Modules;$env:PSModulePath" }
+
 $script:AppName = "Aar318's New Computer Install"
-$script:AppVersion = '2.0.5'
+$script:AppVersion = '2.1.0'
 $script:KoFiUrl = 'https://ko-fi.com/M4M81VBQPJ'
 $script:DonateUrl = 'https://streamelements.com/hor318/tip'
 $script:BackupRoot = Join-Path $env:TEMP 'New Computer Install\Backups'
@@ -81,27 +84,39 @@ Function Import-RunOptions {
     $options = Get-DefaultRunOptions
     If (!$Path) { Return $options }
 
-    $candidate = Get-Content -LiteralPath $Path -Raw -ErrorAction Stop | ConvertFrom-Json -ErrorAction Stop
+    $json = Get-Content -LiteralPath $Path -Raw -ErrorAction Stop
+    If (!$json -or !$json.TrimStart().StartsWith('{')) { Throw 'Settings must be a JSON object.' }
+    $candidate = $json | ConvertFrom-Json -ErrorAction Stop
     ForEach ($property in $candidate.PSObject.Properties) {
-        If ($options.Contains($property.Name)) { $options[$property.Name] = $property.Value }
+        If (!$options.Contains($property.Name)) { Continue }
+        If ($options[$property.Name] -is [bool] -and $property.Value -isnot [bool]) {
+            Throw "Setting [$($property.Name)] requires a JSON boolean (true or false)."
+        }
+        $options[$property.Name] = $property.Value
     }
     Return $options
 }
 
+If ($PSBoundParameters.ContainsKey('Actions') -and ($Actions -join ',') -notmatch '[^,\s]') { Throw 'Select at least one action ID.' }
+ForEach ($name in 'RestoreBackup','SettingsFile','DriverSource') {
+    If ($PSBoundParameters.ContainsKey($name) -and [string]::IsNullOrWhiteSpace($PSBoundParameters[$name])) { Throw "Supply a path for -$name." }
+}
+If (($BackupOnly -and $RestoreBackup) -or ($Prerequisites -and ($BackupOnly -or $RestoreBackup -or $Actions))) {
+    Throw 'Run backup, restore, or prerequisite management separately.'
+}
 If ($SettingsFile) { $SettingsFile = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($SettingsFile) }
 If ($RestoreBackup) { $RestoreBackup = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($RestoreBackup) }
 $script:RunOptions = Import-RunOptions -Path $SettingsFile
 If ($PSBoundParameters.ContainsKey('ComputerName')) { $script:RunOptions.ComputerName = $ComputerName }
 If ($DriverSource) { $script:RunOptions.DriverSource = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($DriverSource) }
 
-$myExe = $script:AppName
-
 Function Start-ElevatedSelf {
     Param ([string[]]$ArgumentList)
 
     $processPath = [Diagnostics.Process]::GetCurrentProcess().MainModule.FileName
     $isPowerShellHost = [IO.Path]::GetFileNameWithoutExtension($processPath) -match '^(powershell|pwsh)$'
-    $quotedArguments = @($ArgumentList | ForEach-Object { '"' + ($_ -replace '"','\"') + '"' })
+    # Double trailing backslashes before a closing quote in the Windows command line.
+    $quotedArguments = @($ArgumentList | ForEach-Object { '"' + ($_ -replace '(\\*)"', '$1$1\"' -replace '(\\+)$','$1$1') + '"' })
 
     If ($isPowerShellHost) {
         If (!(Test-Path -LiteralPath $PSCommandPath)) { Throw 'Unable to locate the running script.' }
@@ -317,7 +332,9 @@ Function PreRequisites {
     Try {
         If ($Items -contains 'WinGet') {
             Initialize-WinGet
-            Write-Host "[$(timeStamp)] WinGet version: $(& winget.exe --version)" -ForegroundColor Gray
+            $version = & winget.exe --version
+            If ($LASTEXITCODE -ne 0 -or !$version) { Throw 'WinGet did not report a working version.' }
+            Write-Host "[$(timeStamp)] WinGet version: $version" -ForegroundColor Gray
         }
     } Catch {
         $failed.Add('WinGet')
@@ -382,7 +399,7 @@ Function Uninstall-Prerequisites {
 
     $chocoRoot = If ($env:ChocolateyInstall) { $env:ChocolateyInstall } Else { Join-Path $env:ProgramData 'chocolatey' }
     $programDataRoot = [IO.Path]::GetFullPath($env:ProgramData).TrimEnd('\') + '\'
-    $resolvedChocoRoot = [IO.Path]::GetFullPath($chocoRoot)
+    $resolvedChocoRoot = [IO.Path]::GetFullPath($chocoRoot).TrimEnd('\')
 
     If (($Items -contains 'Chocolatey') -and (Test-Path -LiteralPath $resolvedChocoRoot) -and $resolvedChocoRoot.StartsWith($programDataRoot,[StringComparison]::OrdinalIgnoreCase)) {
         New-Item -ItemType Directory -Path $script:BackupRoot -Force | Out-Null
@@ -390,7 +407,9 @@ Function Uninstall-Prerequisites {
         If (($rootItem.Attributes -band [IO.FileAttributes]::ReparsePoint) -or !(Test-Path -LiteralPath (Join-Path $resolvedChocoRoot 'bin\choco.exe') -PathType Leaf)) { Throw "Cannot verify the Chocolatey installation folder [$resolvedChocoRoot]." }
         $archive = Join-Path $script:BackupRoot ("Chocolatey-{0}.zip" -f (Get-Date -Format 'yyyy-MM-dd_HH.mm.ss'))
         Write-Host "[$(timeStamp)] Backing up Chocolatey to [$archive] before uninstall." -ForegroundColor Yellow
-        Compress-Archive -Path (Join-Path $resolvedChocoRoot '*') -DestinationPath $archive -CompressionLevel Fastest -ErrorAction Stop
+        # Compress-Archive skips hidden files, which would be lost on uninstall.
+        Add-Type -AssemblyName System.IO.Compression.FileSystem -ErrorAction Stop
+        [IO.Compression.ZipFile]::CreateFromDirectory($resolvedChocoRoot,$archive)
 
         $machinePath = [Environment]::GetEnvironmentVariable('Path','Machine')
         $rootPrefix = $resolvedChocoRoot.TrimEnd('\') + '\'
@@ -461,18 +480,11 @@ Function Get-CurrentDayWeatherLines {
 }
 
 Function myWeather {
-    $weatherContent = $null
-    $weatherError = $null
     $weatherQuery = If (Enable-VirtualTerminalOutput) { '' } Else { '?T' }
-    ForEach ($weatherUri in @("https://wttr.in/$weatherQuery","http://wttr.in/$weatherQuery")) {
-        Try {
-            $weatherContent = [string](Invoke-WebRequest -Uri $weatherUri -Headers @{'User-Agent'='curl'} -UseBasicParsing -TimeoutSec 15).Content
-            If (![string]::IsNullOrWhiteSpace($weatherContent)) { Break }
-        } Catch { $weatherError = $_.Exception.Message }
-    }
+    $weatherContent = [string](Invoke-WebRequest -Uri "https://wttr.in/$weatherQuery" -Headers @{'User-Agent'='curl'} -UseBasicParsing -TimeoutSec 15 -ErrorAction Stop).Content
 
     If ([string]::IsNullOrWhiteSpace($weatherContent)) {
-        Throw "Weather lookup failed: $weatherError"
+        Throw "Weather service returned no forecast."
     }
 
     Try {
@@ -604,20 +616,80 @@ Function PreferIPv4OverIPv6 {
 
 <# =================================================================================================================================
 Function to set the selected Windows power plan     #>
-Function Set-PowerPlan {
-    Param ([ValidateSet('Balanced','HighPerformance')][string]$Plan = 'Balanced')
-
-    $scheme = If ($Plan -eq 'HighPerformance') { '8c5e7fda-e8bf-4a96-9a85-a6e23a8c635c' } Else { '381b4222-f694-41f0-9685-ff5bb260df2e' }
-    $displayName = If ($Plan -eq 'HighPerformance') { 'High Performance' } Else { 'Balanced' }
-    If ($Plan -eq 'HighPerformance' -and ((& powercfg.exe /list | Out-String) -notmatch $scheme)) {
-        Write-Host "[$(timeStamp)] High Performance is not currently exposed; creating it from Windows' built-in template.." -ForegroundColor Cyan
-        $created = & powercfg.exe -duplicatescheme SCHEME_MIN | Out-String
-        If ($created -match '[0-9a-fA-F-]{36}') { $scheme = $Matches[0] }
+Function Test-SystemLid {
+    If ($null -eq $script:SystemLidPresent) {
+        If (!('Aar318.PowerCapabilities' -as [type])) {
+            Add-Type -TypeDefinition @"
+using System.Runtime.InteropServices;
+namespace Aar318 {
+    public static class PowerCapabilities {
+        [DllImport("powrprof.dll", SetLastError=true)]
+        [return: MarshalAs(UnmanagedType.U1)]
+        public static extern bool GetPwrCapabilities([Out] byte[] capabilities);
     }
-    Write-Host "[$(timeStamp)] Setting power plan to [$displayName].." -ForegroundColor Cyan
-    & powercfg.exe -SETACTIVE $scheme
-    If ($LASTEXITCODE -ne 0) { Throw "Windows could not activate the [$displayName] power plan (exit code $LASTEXITCODE)." }
-    Write-Host "[$(timeStamp)] $(& powercfg.exe -GETACTIVESCHEME)" -ForegroundColor Gray
+}
+"@ -ErrorAction Stop
+        }
+        # SYSTEM_POWER_CAPABILITIES begins with three BOOLEANs: power button, sleep button, lid.
+        $capabilities = [byte[]]::new(256)
+        If (![Aar318.PowerCapabilities]::GetPwrCapabilities($capabilities)) { Throw 'Windows could not report whether a lid switch is present.' }
+        $script:SystemLidPresent = $capabilities[2] -ne 0
+    }
+    Return $script:SystemLidPresent
+}
+
+Function Get-SetupPowerScheme {
+    Param ([ValidateSet('Balanced','HighPerformance')][string]$Plan)
+    $template = If ($Plan -eq 'Balanced') { '381b4222-f694-41f0-9685-ff5bb260df2e' } Else { '8c5e7fda-e8bf-4a96-9a85-a6e23a8c635c' }
+    $target = $template
+    $create = $false
+    If ($Plan -eq 'HighPerformance') {
+        $schemes = & powercfg.exe /list | Out-String
+        If ($LASTEXITCODE -ne 0) { Throw 'Windows could not list its power plans.' }
+        If ($schemes -notmatch $template) {
+            # Use the same destination on repeat runs so its AC setting can also be backed up by GUID.
+            $target = '3a33fb3c-e57c-4eec-a79b-047a8561da4f'
+            $create = $schemes -notmatch $target
+        }
+    }
+    [pscustomobject]@{ Target=$target; Template=$template; Create=$create }
+}
+
+Function Get-PluggedInLidAction {
+    Param ([string]$Scheme)
+    $text = & powercfg.exe /qh $Scheme SUB_BUTTONS LIDACTION | Out-String
+    $indices = [regex]::Matches($text,'(?im):\s*0x([0-9a-f]+)[ \t]*\r?$')
+    If ($LASTEXITCODE -ne 0 -or $indices.Count -ne 2) { Throw "Windows could not read the AC and battery lid settings for plan [$Scheme]." }
+    Return [Convert]::ToInt32($indices[0].Groups[1].Value,16)
+}
+
+Function Get-LidPolicy {
+    $path = 'HKLM:\SOFTWARE\Policies\Microsoft\Power\PowerSettings\5ca83367-6e45-459f-a27b-476b1d01c936'
+    Try { (Get-ItemProperty -LiteralPath $path -ErrorAction Stop).ACSettingIndex }
+    Catch [System.Management.Automation.ItemNotFoundException] { }
+}
+
+Function Set-PowerPlan {
+    Param ([ValidateSet('Balanced','HighPerformance')][string]$Plan = 'HighPerformance')
+
+    $scheme = Get-SetupPowerScheme $Plan
+    If ($scheme.Create) {
+        & powercfg.exe /duplicatescheme $scheme.Template $scheme.Target | Out-Host
+        If ($LASTEXITCODE -ne 0) { Throw "Windows could not create the [$Plan] power plan (exit $LASTEXITCODE)." }
+    }
+    Write-Host "[$(timeStamp)] Activating the [$Plan] power plan." -ForegroundColor Cyan
+    & powercfg.exe /setactive $scheme.Target | Out-Host
+    If ($LASTEXITCODE -ne 0) { Throw "Windows could not activate the [$Plan] power plan (exit $LASTEXITCODE)." }
+    If (!(Test-SystemLid)) { Return }
+    $policy = Get-LidPolicy
+    If ($null -ne $policy -and $policy -ne 0) { Throw "Power plan activated. Windows policy requires plugged-in lid action [$policy]." }
+    If ($null -eq $policy -and (Get-PluggedInLidAction $scheme.Target) -ne 0) {
+        & powercfg.exe /setacvalueindex $scheme.Target SUB_BUTTONS LIDACTION 0 | Out-Host
+        If ($LASTEXITCODE -ne 0) { Throw "Windows could not set the plugged-in lid action (exit $LASTEXITCODE)." }
+        & powercfg.exe /setactive $scheme.Target | Out-Host
+        If ($LASTEXITCODE -ne 0 -or (Get-PluggedInLidAction $scheme.Target) -ne 0) { Throw 'Windows did not apply the plugged-in lid action.' }
+    }
+    Write-Host "[$(timeStamp)] Plugged-in lid close: Do nothing." -ForegroundColor Gray
 }
 
 <# =================================================================================================================================
@@ -1391,6 +1463,7 @@ Function GetDriverHealth {
         } # End $Errortext switch
 
         [PSCustomObject] @{
+            DeviceClass = $device.PNPClass
             ErrorCode   = $device.ConfigManagerErrorCode
             ErrorText   = $Errortext
             Device      = If ($device.Caption) { $device.Caption } Else { $device.DeviceID }
@@ -1521,6 +1594,40 @@ Function Test-DriverCatalogAccess {
     Return ($au.UseWUServer -ne 1 -or ($au.UseUpdateClassPolicySource -eq 1 -and $groupPolicy.SetPolicyDrivenUpdateSourceForDriverUpdates -eq 0))
 }
 
+Function Write-LenovoScanOutput {
+    Param ([Parameter(ValueFromPipeline=$true)][AllowEmptyString()][string]$Line)
+    Begin {
+        $lastPercent = -1
+        $reportedSeconds = $null
+        $live = [Environment]::UserInteractive -and ![Console]::IsOutputRedirected
+        $timer = [Diagnostics.Stopwatch]::new()
+        $finish = {
+            If ($timer.IsRunning) {
+                If ($live) { [Console]::WriteLine() }
+                $seconds = If ($null -ne $reportedSeconds) { $reportedSeconds } Else { [int]$timer.Elapsed.TotalSeconds }
+                Write-Host "[$(timeStamp)] Lenovo hardware scan reached $lastPercent% in ${seconds}s."
+                $timer.Reset()
+            }
+        }
+    }
+    Process {
+        If ($Line -match '^\s*(?:\[(?<seconds>\d+)s\])?Scanning(?:\.\.\.| finished\.)\s*\[\s*(?<percent>\d{1,3})%\]\[[ =>]*\]\s*$') {
+            $percent = [int]$Matches.percent
+            If (!$timer.IsRunning) { $timer.Start(); $reportedSeconds = $null }
+            If ($Matches.seconds) { $reportedSeconds = [int]$Matches.seconds }
+            If ($live -and $percent -ne $lastPercent) {
+                Try { [Console]::Write(("{0}Scanning Lenovo hardware... {1,3}%" -f [char]13,$percent)) }
+                Catch { $live = $false }
+            }
+            $lastPercent = $percent
+        } Else {
+            & $finish
+            Write-Host $Line
+        }
+    }
+    End { & $finish }
+}
+
 Function Invoke-LenovoServerDriverRepair {
     $os = Get-CimInstance -ClassName Win32_OperatingSystem -ErrorAction Stop
     If ($os.ProductType -notin @(2,3)) { Return $false }
@@ -1548,7 +1655,7 @@ Function Invoke-LenovoServerDriverRepair {
         Push-Location -LiteralPath $cli[0].DirectoryName
         Try {
             # OneCLI inventories the local machine and OS. Its default package type also includes firmware.
-            & $cli[0].FullName update --scope latest --type dd --checkdevice --quiet --dir $packages.FullName --output $folder.FullName | Out-Host
+            & $cli[0].FullName update --scope latest --type dd --checkdevice --quiet --dir $packages.FullName --output $folder.FullName | Write-LenovoScanOutput
             $code = $LASTEXITCODE
         } Finally { Pop-Location }
         If ($code -eq 3010) { Return $true }
@@ -1562,9 +1669,19 @@ Function Invoke-LenovoServerDriverRepair {
 
 Function Get-DriverCatalogIds {
     Param ($Device)
-    # Keep subsystem IDs first and also search device-specific PCI compatible IDs. Class-only IDs are too broad.
-    @($Device.HardwareIds) + @($Device.CompatibleIds | Where-Object { $_ -match '^PCI\\VEN_[0-9A-F]{4}&DEV_[0-9A-F]{4}$' }) |
-        Where-Object { $_ -match '^[a-z0-9]{2,16}\\[a-z0-9_.&{}#:+\-]{2,145}$' } | Select-Object -Unique
+    # Some controllers expose the OEM subsystem only in the instance path, or only with a revision suffix.
+    $reported = @($Device.HardwareIds) + @($Device.CompatibleIds)
+    $instance = [regex]::Match([string]$Device.InstanceId,'(?i)^(PCI\\[^\\]+)\\').Groups[1].Value
+    $pci = @(@($instance) + $reported | Where-Object { $_ -match '^PCI\\VEN_[0-9a-f]{4}&DEV_[0-9a-f]{4}(?:&|$)' })
+    $subsystem = foreach ($id in $pci) {
+        If ($id -match '^(PCI\\VEN_[0-9a-f]{4}&DEV_[0-9a-f]{4}&SUBSYS_[0-9a-f]{8})(?:&|$)') { $Matches[1] }
+    }
+    $base = foreach ($id in $pci) {
+        If ($id -match '^(PCI\\VEN_[0-9a-f]{4}&DEV_[0-9a-f]{4})') { $Matches[1] }
+    }
+    @($subsystem) + @($Device.HardwareIds) + @($base) |
+        Where-Object { $_ -match '^[a-z0-9]{2,16}\\[a-z0-9_.&{}#:+\-]{2,145}$' -and
+            ($_ -notlike 'PCI\*' -or $_ -match '^PCI\\VEN_[0-9a-f]{4}&DEV_[0-9a-f]{4}(?:&|$)') } | Select-Object -Unique
 }
 
 Function Test-DriverCatalogProduct {
@@ -1572,9 +1689,9 @@ Function Test-DriverCatalogProduct {
 
     If ($Family -eq 'Windows Server') {
         # Catalog uses both marketed years and release tags. Compare the minimum supported Windows build.
-        $builds = @{'2016'=14393;'2019'=17763;'2022'=20348;'2025'=26100;'21H2'=20348;'23H2'=25398;'24H2'=26100}
+        $builds = @{'2008 R2'=7600;'2012'=9200;'2012 R2'=9600;'2016'=14393;'2019'=17763;'2022'=20348;'2025'=26100;'21H2'=20348;'23H2'=25398;'24H2'=26100}
         ForEach ($label in ($Products -split '(?i)(?=(?:Microsoft Server operating system|Windows\s))')) {
-            If ($label -notmatch '^(?:Windows\s+(?:-\s*)?Server|Microsoft Server operating system)[,\s-]*(?:version\s+)?(?<release>20\d{2}|\d{2}H[12])\b(?<later>\s+and\s+later)?') { Continue }
+            If ($label -notmatch '^(?:Windows\s+(?:-\s*)?Server|Microsoft Server operating system)[,\s-]*(?:version\s+)?(?<release>20\d{2}(?:\s+R2)?|\d{2}H[12])\b(?<later>\s+and\s+later)?') { Continue }
             $minimum = $builds[$Matches.release]
             If ($minimum -and ([int]$Release -eq $minimum -or ($Matches.later -and [int]$Release -gt $minimum))) { Return $true }
         }
@@ -1636,6 +1753,31 @@ Function Get-DriverCatalogDownloads {
     }
 }
 
+Function Install-MatchingDriverInf {
+    Param ([string]$Directory,[string[]]$HardwareIds,[switch]$StorageOnly)
+    ForEach ($inf in Get-ChildItem -LiteralPath $Directory -Filter '*.inf' -File -Recurse -ErrorAction Stop) {
+        $content = Get-Content -LiteralPath $inf.FullName -Raw -ErrorAction Stop
+        If ($StorageOnly -and $content -notmatch '(?im)^[ \t]*Class[ \t]*=[ \t]*"?(?:SCSIAdapter|HDC)\b') { Continue }
+        If ($content -match '(?im)^\s*Class\s*=\s*"?Firmware\b') { Continue }
+        $matchingIds = @([regex]::Matches($content,'(?m)^[ \t]*[^;\r\n=]+=[^,;\r\n]+,(?<ids>[^;\r\n]+)') | ForEach-Object {
+            $_.Groups['ids'].Value -split ',' | ForEach-Object { $_.Trim().Trim('"') } | Where-Object { $_ -in $HardwareIds }
+        })
+        If (!$matchingIds.Count) { Continue }
+        $signed = $false
+        ForEach ($ref in [regex]::Matches($content,'(?im)^[ \t]*CatalogFile(?:\.[a-z0-9.]+)?\s*=\s*"?(?<name>[a-z0-9_.-]+\.cat)\b')) {
+            $catalogFile = Join-Path $inf.DirectoryName $ref.Groups['name'].Value
+            If (!(Test-Path -LiteralPath $catalogFile -PathType Leaf)) { Continue }
+            $signature = Get-AuthenticodeSignature -LiteralPath $catalogFile
+            If ($signature.Status -eq 'Valid' -and $signature.SignerCertificate.Subject -match '^CN=Microsoft Windows\b') { $signed = $true; Break }
+        }
+        If (!$signed) { Write-Warning "[$(timeStamp)] Skipping [$($inf.Name)]: a valid Microsoft driver catalog signature was unavailable."; Continue }
+        & pnputil.exe /add-driver $inf.FullName /install | Out-Host
+        If ($LASTEXITCODE -eq 3010) { Return $true }
+        If ($LASTEXITCODE -notin @(0,259)) { Write-Warning "[$(timeStamp)] PnPUtil returned exit code $LASTEXITCODE for [$($inf.Name)]." }
+    }
+    Return $false
+}
+
 Function Install-DriverCatalogDownload {
     Param ([object]$Download,[string[]]$HardwareIds)
 
@@ -1654,26 +1796,7 @@ Function Install-DriverCatalogDownload {
         }
         If ($LASTEXITCODE -ne 0) { Throw "CAB extraction exited with code $LASTEXITCODE." }
 
-        ForEach ($inf in Get-ChildItem -LiteralPath $expanded -Filter '*.inf' -File -Recurse -ErrorAction Stop) {
-            $content = Get-Content -LiteralPath $inf.FullName -Raw -ErrorAction Stop
-            If ($content -match '(?im)^\s*Class\s*=\s*"?Firmware\b') { Continue }
-            $matchingIds = @([regex]::Matches($content,'(?m)^[ \t]*[^;\r\n=]+=[^,;\r\n]+,(?<ids>[^;\r\n]+)') | ForEach-Object {
-                $_.Groups['ids'].Value -split ',' | ForEach-Object { $_.Trim().Trim('"') } | Where-Object { $_ -in $HardwareIds }
-            })
-            If (!$matchingIds.Count) { Continue }
-            $signed = $false
-            ForEach ($ref in [regex]::Matches($content,'(?im)^[ \t]*CatalogFile(?:\.[a-z0-9.]+)?\s*=\s*"?(?<name>[a-z0-9_.-]+\.cat)\b')) {
-                $catalogFile = Join-Path $inf.DirectoryName $ref.Groups['name'].Value
-                If (!(Test-Path -LiteralPath $catalogFile -PathType Leaf)) { Continue }
-                $signature = Get-AuthenticodeSignature -LiteralPath $catalogFile
-                If ($signature.Status -eq 'Valid' -and $signature.SignerCertificate.Subject -match '^CN=Microsoft Windows\b') { $signed = $true; Break }
-            }
-            If (!$signed) { Write-Warning "[$(timeStamp)] Skipping [$($inf.Name)]: a valid Microsoft driver catalog signature was unavailable."; Continue }
-            & pnputil.exe /add-driver $inf.FullName /install | Out-Host
-            If ($LASTEXITCODE -eq 3010) { Return $true }
-            If ($LASTEXITCODE -notin @(0,259)) { Write-Warning "[$(timeStamp)] PnPUtil returned exit code $LASTEXITCODE for [$($inf.Name)]." }
-        }
-        Return $false
+        Return (Install-MatchingDriverInf -Directory $expanded -HardwareIds $HardwareIds)
     } Finally {
         Remove-Item -LiteralPath $folder -Recurse -Force -ErrorAction SilentlyContinue
     }
@@ -1707,6 +1830,10 @@ Function Invoke-DriverCatalogRepair {
         $testedDownloads = @{}
         $downloads = 0
         $queries = @(@($ids[0],$ids[-1]) + $ids | Select-Object -Unique -First 4)
+        If ($family -eq 'Windows Server' -and $device.DeviceClass -in @('SCSIAdapter','HDC') -and
+            $device.Device -match '\d' -and $device.Device -match '^[\w ().+/-]{5,100}$') {
+            $queries += $device.Device
+        }
         :deviceSearch ForEach ($id in $queries) {
             $search = If ($family -eq 'Windows Server') { "$id Server" } Else { $id }
             $query = [uri]::EscapeDataString($search)
@@ -1847,6 +1974,12 @@ Function PnPDevices {
     $rebootRequired = $false
     ForEach ($device in $devices) {
         Try {
+            If ($script:InstallationType -like 'Server*' -and $device.ErrorCode -in @(22,43) -and
+                ($device.DeviceClass -in @('SCSIAdapter','HDC','Storage','DiskDrive','Volume') -or
+                 ((@($device.HardwareIds) + @($device.CompatibleIds)) -match '(?:\\|&)CC_01[0-9A-F]{2}'))) {
+                Write-Warning "[$(timeStamp)] Leaving server storage device [$($device.InstanceId)] in its current state. Review Code $($device.ErrorCode) before enabling or restarting it."
+                Continue
+            }
             Switch ($device.ErrorCode) {
                 22 { Enable-PnpDevice -InstanceId $device.InstanceId -Confirm:$false -ErrorAction Stop }
                 43 {
@@ -1862,6 +1995,19 @@ Function PnPDevices {
     $driverProblemCodes = @(1,2,3,4,8,10,18,21,23,24,28,31,43)
     $targets = @(GetDriverHealth | Where-Object ErrorCode -In $driverProblemCodes)
     $source = [string]$script:RunOptions.DriverSource
+    If (!$source -and $targets.Count -and !$rebootRequired -and $script:InstallationType -like 'Server*') {
+        $storageFolder = Join-Path $script:ApplicationRoot 'Drivers\Storage'
+        If (Test-Path -LiteralPath $storageFolder -PathType Container) {
+            Try {
+                $pciIds = @($targets | ForEach-Object { Get-DriverCatalogIds $_ } | Where-Object { $_ -like 'PCI\*' } | Select-Object -Unique)
+                If ($pciIds.Count) {
+                    Write-Host "[$(timeStamp)] Checking extracted server storage drivers in [$storageFolder]."
+                    $rebootRequired = Install-MatchingDriverInf -Directory $storageFolder -HardwareIds $pciIds -StorageOnly
+                    $targets = @(GetDriverHealth | Where-Object ErrorCode -In $driverProblemCodes)
+                }
+            } Catch { $driverFailures.Add("OEM storage driver folder: $($_.Exception.Message.Trim())") }
+        }
+    }
     If ($source -and $targets.Count -and !$rebootRequired) {
         Try {
             $folder = Get-Item -LiteralPath $source -ErrorAction Stop
@@ -1884,20 +2030,23 @@ Function PnPDevices {
     $remaining = @(GetDriverHealth)
     $rebootRequired = $rebootRequired -or $script:DriverRebootPending
     $unresolved = @($remaining | Where-Object ErrorCode -In $driverProblemCodes)
-    If ($unresolved.Count -and !$rebootRequired -and 14 -notin $remaining.ErrorCode) {
-        $priorCount = $unresolved.Count
-        Try { $rebootRequired = Invoke-LenovoServerDriverRepair }
-        Catch { $driverFailures.Add("Lenovo server drivers: $($_.Exception.Message.Trim())"); Write-Warning $driverFailures[$driverFailures.Count - 1] }
+    $sources = @('Catalog')
+    If ($script:InstallationType -like 'Server*') {
+        $sources = If ($unresolved.Count -eq 1 -and $unresolved[0].InstanceId -like 'PCI\*') {
+            'Catalog','Lenovo'
+        } Else { 'Lenovo','Catalog' }
+    }
+    ForEach ($driverSourceName in $sources) {
+        If (!$unresolved.Count -or $rebootRequired -or 14 -in $remaining.ErrorCode) { Break }
+        Try {
+            If ($driverSourceName -eq 'Catalog') { $rebootRequired = Invoke-DriverCatalogRepair -Devices $unresolved }
+            Else { $rebootRequired = Invoke-LenovoServerDriverRepair }
+        } Catch {
+            $driverFailures.Add("$driverSourceName driver search: $($_.Exception.Message.Trim())")
+            Write-Warning $driverFailures[$driverFailures.Count - 1]
+        }
         $remaining = @(GetDriverHealth)
         $unresolved = @($remaining | Where-Object ErrorCode -In $driverProblemCodes)
-        If ($unresolved.Count -lt $priorCount) {
-            Write-Host "[$(timeStamp)] Driver problems after the server repair pass: $($unresolved.Count) (previously $priorCount)."
-        }
-    }
-    If ($unresolved.Count -and !$rebootRequired -and 14 -notin $remaining.ErrorCode) {
-        Try { $rebootRequired = Invoke-DriverCatalogRepair -Devices $unresolved }
-        Catch { $driverFailures.Add("Microsoft Update Catalog: $($_.Exception.Message.Trim())") }
-        $remaining = @(GetDriverHealth)
     }
     ForEach ($device in $remaining) {
         Write-Warning "[$(timeStamp)] [$($device.Device)] still reports Code $($device.ErrorCode). Instance ID: $($device.InstanceId)"
@@ -1924,24 +2073,11 @@ Function EnableVerboseStatus {
       [ValidateSet( 'Enable','Disable' )][String]$VerboseLoginStatus = 'Enable'
     )
 
-    If ( $VerboseLoginStatus -eq 'Enable' ) {
-        Write-Host "[$(timeStamp)] Verbose login status: enabled" -ForegroundColor Gray
-            If (( Get-CimInstance -ClassName 'Win32_OperatingSystem' ).ProductType -eq 1 ) {
-                Set-ItemProperty -Path "HKLM:\Software\Microsoft\Windows\CurrentVersion\Policies\System" -Name "VerboseStatus" -Type DWord -Value 1
-            } Else {
-                Remove-ItemProperty -Path "HKLM:\Software\Microsoft\Windows\CurrentVersion\Policies\System" -Name "VerboseStatus" -ErrorAction SilentlyContinue
-            }
-    }
-
-    If ( $VerboseLoginStatus -eq 'Disable' ) {
-        Write-Host "[$(timeStamp)] Verbose login status: disabled" -ForegroundColor Gray
-            If (( Get-CimInstance -ClassName 'Win32_OperatingSystem').ProductType -eq 1 ) {
-                Remove-ItemProperty -Path "HKLM:\Software\Microsoft\Windows\CurrentVersion\Policies\System" -Name "VerboseStatus" -ErrorAction SilentlyContinue
-            } Else {
-                Set-ItemProperty -Path "HKLM:\Software\Microsoft\Windows\CurrentVersion\Policies\System" -Name "VerboseStatus" -Type DWord -Value 0
-            }
-    }
-
+    $path = 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Policies\System'
+    Initialize-RegistryKey $path
+    $enabled = [int]($VerboseLoginStatus -eq 'Enable')
+    New-ItemProperty -Path $path -Name VerboseStatus -PropertyType DWord -Value $enabled -Force -ErrorAction Stop | Out-Null
+    Write-Host "[$(timeStamp)] Verbose login status: $VerboseLoginStatus" -ForegroundColor Gray
 } # End EnableVerboseStatus Function
 
 Function ShowShutdownOnLockScreen {
@@ -2165,69 +2301,76 @@ Function LoginAnimation {
     }
 }
 
-Function RevertContextMenuW11 {
-    Param(
-        [ValidateSet('Enable','Disable')]
-        $RestoreMenu
-    )
-
-    If ( $RestoreMenu -eq 'Enable' ) {
-        Function BuildCheck {
-            Param( $buildCheck )
-            If ($buildCheck -ge 22000) { $winVer = "Win11" } Else { $winVer = "Win10orLower Version [$buildCheck]" }
-                Return $winVer
-        }
-
-        $current_build = (Get-ItemProperty 'HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion' -Name CurrentBuild).CurrentBuild
-        $converted_build = BuildCheck $current_build
-
-        $cmdExplorer = { taskkill /f /im explorer.exe ; Start-Process explorer.exe }
-
-            Switch ($converted_build) {
-                "Win11" {
-                    Write-Host "[$(timeStamp)] Win11 context menu reverted to classic. Build: [$current_build]" -ForegroundColor Cyan
-                    $contextPath = 'HKCU:\Software\Classes\CLSID\{86ca1aa0-34aa-4e8b-a509-50c905bae2a2}\InprocServer32'
-                    Initialize-RegistryKey $contextPath
-                    Set-Item -LiteralPath $contextPath -Value ''
-                    & $cmdExplorer
-                }
-                Default { Write-Host "[$(timeStamp)] Not Win11 [$converted_build] — context menu unchanged." -ForegroundColor Gray }
-            }
-    } Else {
-        Write-Host "[$(timeStamp)] Context menu: no change requested." -ForegroundColor Gray
+Function Restart-CurrentExplorer {
+    $session = [Diagnostics.Process]::GetCurrentProcess().SessionId
+    $shells = @(Get-Process -Name explorer -ErrorAction SilentlyContinue | Where-Object SessionId -EQ $session)
+    If (!$shells.Count -or $session -eq 0) { Return }
+    $shells | Stop-Process -Force -ErrorAction Stop
+    Start-Sleep -Seconds 2
+    If (!(Get-Process -Name explorer -ErrorAction SilentlyContinue | Where-Object SessionId -EQ $session)) {
+        Start-Process -FilePath "$env:SystemRoot\explorer.exe"
     }
+}
 
+# Explorer's newer context menu uses a second COM registration during the phased rollout.
+$script:MenuKeys = @(
+    'Software\Classes\CLSID\{86ca1aa0-34aa-4e8b-a509-50c905bae2a2}\InprocServer32'
+    'Software\Classes\CLSID\{51668040-5e31-4023-bbe3-149163bd80f1}\InprocServer32'
+)
+
+Function Get-MenuSettings {
+    ForEach ($path in $script:MenuKeys) {
+        $key = [Microsoft.Win32.Registry]::CurrentUser.OpenSubKey($path)
+        Try {
+            $value = $null
+            If ($key -and $key.GetValueNames() -contains '') {
+                If ($key.GetValueKind('') -ne 'String') { Throw "Unexpected registry type at HKCU\$path." }
+                $value = $key.GetValue('')
+            }
+            [pscustomobject]@{ ActionId='ClassicContextMenu'; Type='ContextMenu'; Path=$path; Exists=($null -ne $key); Value=$value }
+        } Finally { If ($key) { $key.Dispose() } }
+    }
+}
+
+Function Set-MenuSetting {
+    Param ($Entry)
+    # Backups through 2.0.6 contain only the original entry, without a path.
+    $path = If ($null -eq $Entry.Path) { $script:MenuKeys[0] } Else { [string]$Entry.Path }
+    If ($path -notin $script:MenuKeys) { Throw 'Unknown context menu registration.' }
+    $root = [Microsoft.Win32.Registry]::CurrentUser
+    If ($Entry.Exists) { $key = $root.CreateSubKey($path) }
+    Else { $key = $root.OpenSubKey($path,$true) }
+    If (!$key) { Return }
+    Try {
+        If ($Entry.Exists -and $null -ne $Entry.Value) {
+            $key.SetValue('',[string]$Entry.Value,[Microsoft.Win32.RegistryValueKind]::String)
+        } Else {
+            $key.DeleteValue('',$false)
+            If (!$Entry.Exists -and !$key.ValueCount -and !$key.SubKeyCount) { $root.DeleteSubKey($path,$false) }
+        }
+    } Finally { $key.Dispose() }
+}
+
+Function RevertContextMenuW11 {
+    Param ([bool]$RefreshLater)
+    $settings = @(Get-MenuSettings)
+    If ($settings | Where-Object { $_.Value }) { Throw 'A custom context menu registration exists. Leaving both registrations unchanged.' }
+    ForEach ($entry in $settings) {
+        If ($null -eq $entry.Value) {
+            $entry.Exists = $true
+            $entry.Value = ''
+            Set-MenuSetting $entry
+        }
+    }
+    If ((Get-ActionState ClassicContextMenu) -ne 'Applied') { Throw 'Classic menu registry verification failed.' }
+    Write-Host "[$(timeStamp)] Both classic menu entries verified. Explorer must reload for the change to appear." -ForegroundColor Cyan
+    If (!$RefreshLater) { Restart-CurrentExplorer }
 }
 
 Function Win11Widgets {
-    Param(
-        [ValidateSet('Enable','Disable')]
-        $Status
-    )
-
-    If ( $Status -eq 'Disable' ) {
-        Function BuildCheck {
-            Param( $buildCheck )
-            If ($buildCheck -ge 22000) { $winVer = "Win11" } Else { $winVer = "Win10orLower Version [$buildCheck]" }
-                Return $winVer
-        }
-
-        $current_build = (Get-ItemProperty 'HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion' -Name CurrentBuild).CurrentBuild
-        $converted_build = BuildCheck $current_build
-
-        Switch ($converted_build) {
-            "Win11" {
-                Write-Host "[$(timeStamp)] Removing Win11 Widgets. Build: [$current_build]" -ForegroundColor Cyan
-                $packages = @(Get-AppxPackage -Name MicrosoftWindows.Client.WebExperience -ErrorAction Stop)
-                ForEach ($package in $packages) { Remove-AppxPackage -Package $package.PackageFullName -ErrorAction Stop }
-                If (Get-AppxPackage -Name MicrosoftWindows.Client.WebExperience -ErrorAction Stop) { Throw 'Windows Web Experience Pack is still registered for this user.' }
-            }
-            Default { Write-Host "[$(timeStamp)] Not Win11 [$converted_build] — widgets unchanged." -ForegroundColor Gray }
-        }
-    } Else {
-        Write-Host "[$(timeStamp)] Win11 widgets: no change requested." -ForegroundColor Gray
-    }
-
+    $packages = @(Get-AppxPackage -Name MicrosoftWindows.Client.WebExperience -ErrorAction Stop)
+    ForEach ($package in $packages) { Remove-AppxPackage -Package $package.PackageFullName -ErrorAction Stop }
+    If (Get-AppxPackage -Name MicrosoftWindows.Client.WebExperience -ErrorAction Stop) { Throw 'Windows Web Experience Pack is still registered for this user.' }
 }
 
 <# =================================================================================================================================
@@ -2611,12 +2754,13 @@ Function Set-PrivacySetting {
     Write-Host "[$(timeStamp)] Privacy setting [$Setting] is disabled." -ForegroundColor Gray
 }
 
-Function Disable-WindowsAIFeatures {
+$script:CopilotPackages = @('Microsoft.Copilot','MicrosoftWindows.Client.CoPilot','Microsoft.Windows.Ai.Copilot.Provider')
+
+Function Get-AIPolicies {
     Param (
         [bool]$WindowsPolicies = $true,
         [bool]$EdgePolicies = $true,
-        [bool]$NotepadPolicy = $true,
-        [bool]$RemoveCopilotPackages = $false
+        [bool]$NotepadPolicy = $true
     )
 
     $policies = [Collections.Generic.List[object]]::new()
@@ -2640,6 +2784,13 @@ Function Disable-WindowsAIFeatures {
     }
     If ($NotepadPolicy) { $policies.Add(@('HKLM:\SOFTWARE\Policies\WindowsNotepad','DisableAIFeatures',1)) }
 
+    Return ,$policies
+}
+
+Function Disable-WindowsAIFeatures {
+    Param ([bool]$WindowsPolicies=$true,[bool]$EdgePolicies=$true,[bool]$NotepadPolicy=$true,[bool]$RemoveCopilotPackages=$false)
+    $policies = Get-AIPolicies $WindowsPolicies $EdgePolicies $NotepadPolicy
+    If (!$policies.Count -and !$RemoveCopilotPackages) { Throw 'Select at least one Windows AI option.' }
     ForEach ($policy in $policies) {
         Initialize-RegistryKey $policy[0]
         New-ItemProperty -Path $policy[0] -Name $policy[1] -PropertyType DWord -Value $policy[2] -Force | Out-Null
@@ -2647,35 +2798,79 @@ Function Disable-WindowsAIFeatures {
     Write-Host "[$(timeStamp)] Applied [$($policies.Count)] machine/current-user Windows AI policies." -ForegroundColor Gray
 
     If ($RemoveCopilotPackages) {
-        $packageNames=@('Microsoft.Copilot','MicrosoftWindows.Client.CoPilot','Microsoft.Windows.Ai.Copilot.Provider')
-        $installed=@(Get-AppxPackage -AllUsers -ErrorAction SilentlyContinue | Where-Object Name -In $packageNames)
+        $packageNames=$script:CopilotPackages
+        $installed=@(Get-AppxPackage -AllUsers -ErrorAction Stop | Where-Object Name -In $packageNames)
         ForEach ($package in $installed) {
             Write-Host "[$(timeStamp)] Removing Copilot package [$($package.Name)].." -ForegroundColor Gray
             Remove-AppxPackage -Package $package.PackageFullName -AllUsers -ErrorAction Stop
         }
-        $provisioned=@(Get-AppxProvisionedPackage -Online -ErrorAction SilentlyContinue | Where-Object DisplayName -In $packageNames)
+        $provisioned=@(Get-AppxProvisionedPackage -Online -ErrorAction Stop | Where-Object DisplayName -In $packageNames)
         ForEach ($package in $provisioned) {
             Write-Host "[$(timeStamp)] Removing provisioned Copilot package [$($package.DisplayName)].." -ForegroundColor Gray
             Remove-AppxProvisionedPackage -Online -PackageName $package.PackageName -AllUsers -ErrorAction Stop | Out-Null
         }
+        If ((Get-AppxPackage -AllUsers -ErrorAction Stop | Where-Object Name -In $packageNames) -or
+            (Get-AppxProvisionedPackage -Online -ErrorAction Stop | Where-Object DisplayName -In $packageNames)) { Throw 'Copilot packages remain installed or provisioned.' }
         Write-Host "[$(timeStamp)] Copilot Appx removal finished. CoreAI, CBS, Defender, files, and scheduled tasks were intentionally preserved." -ForegroundColor Cyan
     }
 }
 
-Function Set-DnsProvider {
-    Param ([ValidateSet('Dynamic','Cloudflare','Quad9','Google','AdGuard')][string]$Provider = 'Dynamic')
-    $servers = Get-DnsProviderAddresses
-    $adapters = @(Get-NetAdapter -ErrorAction Stop | Where-Object Status -EQ Up)
-    If (!$adapters) { Throw 'No active network adapters were found.' }
-    ForEach ($adapter in $adapters) {
-        If ($Provider -eq 'Dynamic') {
-            Set-DnsClientServerAddress -InterfaceIndex $adapter.InterfaceIndex -ResetServerAddresses -ErrorAction Stop
-        } Else {
-            Set-DnsClientServerAddress -InterfaceIndex $adapter.InterfaceIndex -ServerAddresses $servers[$Provider] -ErrorAction Stop
-        }
-        Write-Host "[$(timeStamp)] DNS [$Provider] applied to [$($adapter.Name)]." -ForegroundColor Gray
+Function Get-DnsSetupInterface {
+    # Enumerating DNS rows once avoids an error for active team members or virtual NICs without a DNS binding.
+    $rows = @(Get-DnsClientServerAddress -ErrorAction Stop)
+    $globalDns = foreach ($path in 'HKLM:\SOFTWARE\Policies\Microsoft\Windows NT\DNSClient','HKLM:\SYSTEM\CurrentControlSet\Services\Tcpip\Parameters','HKLM:\SYSTEM\CurrentControlSet\Services\Tcpip6\Parameters') {
+        Try { (Get-ItemProperty -LiteralPath $path -ErrorAction Stop).NameServer }
+        Catch [System.Management.Automation.ItemNotFoundException] { }
     }
-    Clear-DnsClientCache -ErrorAction SilentlyContinue
+    ForEach ($adapter in Get-NetAdapter -ErrorAction Stop | Where-Object Status -eq 'Up') {
+        $bound = @($rows | Where-Object InterfaceIndex -eq $adapter.InterfaceIndex)
+        If (!$bound.Count) { Continue }
+        $guid = ([guid]$adapter.InterfaceGuid).ToString('B')
+        $static = @{}
+        foreach ($family in 'IPv4','IPv6') {
+            $protocol = If ($family -eq 'IPv4') { 'Tcpip' } Else { 'Tcpip6' }
+            Try { $static[$family] = (Get-ItemProperty -LiteralPath "HKLM:\SYSTEM\CurrentControlSet\Services\$protocol\Parameters\Interfaces\$guid" -ErrorAction Stop).NameServer }
+            Catch [System.Management.Automation.ItemNotFoundException] { }
+        }
+        [pscustomobject]@{
+            Name=$adapter.Name; Guid=$guid; Rows=$bound; Static=$static
+            IPv4=$bound | Where-Object AddressFamily -eq 2 | Select-Object -First 1
+            Configured=@(@($globalDns) + @($static.Values) + @($bound | ForEach-Object { $_.ServerAddresses }) | Where-Object { ![string]::IsNullOrWhiteSpace($_) }).Count -gt 0
+        }
+    }
+}
+
+Function Set-DnsProvider {
+    Param ([ValidateSet('Dynamic','Cloudflare','Quad9','Google','AdGuard')][string]$Provider='Dynamic',[string[]]$BackedUpInterfaces)
+
+    If ($Provider -eq 'Dynamic') {
+        Write-Host "[$(timeStamp)] DNS settings preserved. Unconfigured interfaces keep Windows automatic DNS." -ForegroundColor Gray
+        Return
+    }
+    $servers = (Get-DnsProviderAddresses)[$Provider]
+    $changed = 0
+    $failures = [Collections.Generic.List[string]]::new()
+    $interfaces = @(Get-DnsSetupInterface)
+    ForEach ($nic in $interfaces) {
+        If ($nic.Configured -or !$nic.IPv4) {
+            Write-Host "[$(timeStamp)] Preserved DNS on [$($nic.Name)]." -ForegroundColor Gray
+            Continue
+        }
+        If ($nic.Guid -notin $BackedUpInterfaces) {
+            Write-Warning "[$(timeStamp)] Skipped [$($nic.Name)]: no pre-change IPv4 DNS backup for this interface."
+            Continue
+        }
+        Try {
+            Set-DnsClientServerAddress -InputObject $nic.IPv4 -ServerAddresses $servers -ErrorAction Stop
+            $changed++
+            $actual = Get-DnsClientServerAddress -InterfaceIndex $nic.IPv4.InterfaceIndex -AddressFamily IPv4 -ErrorAction Stop
+            If (($actual.ServerAddresses -join ',') -ne ($servers -join ',')) { Throw "DNS verification failed for [$($nic.Name)]." }
+            Write-Host "[$(timeStamp)] DNS [$Provider] applied to previously unconfigured [$($nic.Name)]." -ForegroundColor Gray
+        } Catch { $failures.Add("[$($nic.Name)] $($_.Exception.Message.Trim())") }
+    }
+    If (!$interfaces.Count) { Write-Host "[$(timeStamp)] No active DNS interfaces to configure." -ForegroundColor Gray }
+    If ($changed) { Clear-DnsClientCache -ErrorAction SilentlyContinue }
+    If ($failures.Count) { Throw ($failures -join ' | ') }
 }
 
 Function Get-DnsProviderAddresses {
@@ -2853,8 +3048,15 @@ Function Get-RegistryValueState {
 }
 
 Function Get-ActionState {
-    Param ([string]$ActionId)
+    Param ([string]$ActionId,[string]$SkipReason)
+    If ($SkipReason) { Return $SkipReason }
     Try {
+        If ($ActionId -eq 'ClassicContextMenu') {
+            $count = @(Get-MenuSettings | Where-Object { $null -ne $_.Value -and $_.Value -eq '' }).Count
+            If ($count -eq 2) { Return 'Applied' }
+            If ($count) { Return 'Partial (1/2)' }
+            Return 'Not applied'
+        }
         If ($ActionId -eq 'FastStartup') { Return (Get-FastStartupState) }
         If ($ActionId -eq 'NewsTaskbar' -and !(Test-NewsAndInterestsPolicy)) { Return 'Unavailable (Windows 10 policy)' }
         $states = @{
@@ -2891,10 +3093,35 @@ Function Get-ActionState {
         }
         If ($states.ContainsKey($ActionId)) {
             $state = $states[$ActionId]
-            Return (Get-RegistryValueState -Path $state[0] -Name $state[1] -Expected $state[2])
+            $result = Get-RegistryValueState -Path $state[0] -Name $state[1] -Expected $state[2]
+            If ($result -eq 'Applied' -and $ActionId -in 'ControlPanelView','StoreAutoDownload','StorageSense','PrivacyActivityHistory','AppSuggestions') {
+                ForEach ($spec in (Get-RegistryBackupSpecs)[$ActionId]) {
+                    $settings=Get-ItemProperty -LiteralPath $spec.Path -ErrorAction SilentlyContinue
+                    ForEach ($name in $spec.Names) {
+                        $expected = Switch ($name) {
+                            'ConfigStorageSenseGlobalCadence' { 30 }
+                            'AutoDownload' { 2 }
+                            { $_ -in 'AllowStorageSenseGlobal','AllowStorageSenseTemporaryFilesCleanup','StartupPage','DisableWindowsConsumerFeatures' } { 1 }
+                            Default { 0 }
+                        }
+                        If ($null -eq $settings.$name -or $settings.$name -ne $expected) { Return 'Partial (settings)' }
+                    }
+                }
+            }
+            Return $result
         }
         Switch ($ActionId) {
-            'PowerPlan' { $active=& powercfg.exe /getactivescheme | Out-String; $pattern=If($script:RunOptions.PowerPlan -eq 'HighPerformance'){'High performance|8c5e7fda-e8bf-4a96-9a85-a6e23a8c635c'}Else{'Balanced|381b4222-f694-41f0-9685-ff5bb260df2e'}; Return $(If($active -match $pattern){'Applied'}Else{'Different'}) }
+            'PowerPlan' {
+                $scheme = Get-SetupPowerScheme $script:RunOptions.PowerPlan
+                $active = & powercfg.exe /getactivescheme | Out-String
+                If ($LASTEXITCODE -ne 0 -or $active -notmatch $scheme.Target) { Return 'Different' }
+                If (Test-SystemLid) {
+                    $policy = Get-LidPolicy
+                    If ($null -ne $policy -and $policy -ne 0) { Return 'Managed (AC lid close)' }
+                    If ($null -eq $policy -and (Get-PluggedInLidAction $scheme.Target) -ne 0) { Return 'Partial (AC lid close)' }
+                }
+                Return 'Applied'
+            }
             'TimeZone' { Return $(If((Get-TimeZone).Id -eq "$($script:RunOptions.TimeZone) Standard Time"){'Applied'}Else{'Different'}) }
             'UpdateHours' {
                 $settings=Get-ItemProperty 'HKLM:\SOFTWARE\Microsoft\WindowsUpdate\UX\Settings' -ErrorAction SilentlyContinue
@@ -2928,45 +3155,30 @@ Function Get-ActionState {
                 Return 'Not applied'
             }
             'DNS' {
-                $adapters = @(Get-NetAdapter -ErrorAction Stop | Where-Object Status -EQ Up)
-                If (!$adapters.Count) { Return 'Unavailable (no active adapters)' }
-                $provider = $script:RunOptions.DnsProvider
-                $expected = (Get-DnsProviderAddresses)[$provider]
-                $applied = 0
-                ForEach ($adapter in $adapters) {
-                    If ($provider -eq 'Dynamic') {
-                        $guid = ([guid]$adapter.InterfaceGuid).ToString('B')
-                        $static = ForEach ($protocol in 'Tcpip','Tcpip6') {
-                            $path = "HKLM:\SYSTEM\CurrentControlSet\Services\$protocol\Parameters\Interfaces\$guid"
-                            Try { (Get-ItemProperty -LiteralPath $path -ErrorAction Stop).NameServer }
-                            Catch [System.Management.Automation.ItemNotFoundException] { }
-                        }
-                        If (!@($static | Where-Object { $_ }).Count) { $applied++ }
-                    } Else {
-                        $dns = Get-DnsClientServerAddress -InterfaceIndex $adapter.InterfaceIndex -AddressFamily IPv4 -ErrorAction Stop
-                        If (($dns.ServerAddresses -join ',') -eq ($expected -join ',')) { $applied++ }
-                    }
-                }
-                If ($applied -eq $adapters.Count) { Return "Applied ($provider)" }
-                If ($applied) { Return "Partial ($applied/$($adapters.Count) adapters)" }
-                Return 'Different'
+                If ($script:RunOptions.DnsProvider -eq 'Dynamic') { Return 'Ready (preserve DNS)' }
+                $interfaces = @(Get-DnsSetupInterface)
+                If (!$interfaces.Count) { Return 'Unavailable (no active DNS interfaces)' }
+                $empty = @($interfaces | Where-Object { $_.IPv4 -and !$_.Configured }).Count
+                If ($empty) { Return "Needs setup ($empty empty)" }
+                Return 'Ready (existing DNS preserved)'
             }
             'WindowsAI' {
-                $checks=@()
-                If($script:RunOptions.DisableWindowsAIPolicies){
-                    $windowsAI=Get-ItemProperty 'HKLM:\SOFTWARE\Policies\Microsoft\Windows\WindowsAI' -ErrorAction SilentlyContinue
-                    $checks += ($windowsAI.DisableAIDataAnalysis -eq 1 -and $windowsAI.AllowRecallEnablement -eq 0 -and $windowsAI.TurnOffSavingSnapshots -eq 1)
+                $options=$script:RunOptions
+                $policies=Get-AIPolicies $options.DisableWindowsAIPolicies $options.DisableEdgeAIPolicies $options.DisableNotepadAI
+                $checks=@(ForEach ($policy in $policies) {
+                    (Get-RegistryValueState $policy[0] $policy[1] $policy[2]) -eq 'Applied'
+                })
+                If ($options.RemoveCopilotPackages) {
+                    # Online provisioning queries can block the GUI. Verify during removal.
+                    Return 'Check on run (packages)'
                 }
-                If($script:RunOptions.DisableEdgeAIPolicies){$checks += ((Get-ItemProperty 'HKLM:\SOFTWARE\Policies\Microsoft\Edge' -ErrorAction SilentlyContinue).CopilotPageContext -eq 0)}
-                If($script:RunOptions.DisableNotepadAI){$checks += ((Get-ItemProperty 'HKLM:\SOFTWARE\Policies\WindowsNotepad' -ErrorAction SilentlyContinue).DisableAIFeatures -eq 1)}
-                If($script:RunOptions.RemoveCopilotPackages){$checks += (@(Get-AppxPackage -AllUsers -ErrorAction SilentlyContinue | Where-Object Name -In @('Microsoft.Copilot','MicrosoftWindows.Client.CoPilot','Microsoft.Windows.Ai.Copilot.Provider')).Count -eq 0)}
-                If(!$checks.Count){Return 'Needs input'}
-                $applied=@($checks|Where-Object {$_}).Count
-                If($applied -eq $checks.Count){Return 'Applied'}
-                If($applied -gt 0){Return "Partial ($applied/$($checks.Count) settings)"}
+                If (!$checks.Count) { Return 'Needs input' }
+                $applied=@($checks | Where-Object { $_ }).Count
+                If ($applied -eq $checks.Count) { Return 'Applied' }
+                If ($applied) { Return "Partial ($applied/$($checks.Count) settings)" }
                 Return 'Not applied'
             }
-            'RemoveMcAfee' { $found=Get-ItemProperty 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\*','HKLM:\SOFTWARE\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall\*' -ErrorAction SilentlyContinue | Where-Object DisplayName -Match 'McAfee|WebAdvisor' | Select-Object -First 1; Return $(If($found){'Detected'}Else{'Clean'}) }
+            'RemoveMcAfee' { $found=Get-ItemProperty 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\*','HKLM:\SOFTWARE\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall\*' -ErrorAction SilentlyContinue | Where-Object DisplayName -Match 'McAfee|WebAdvisor' | Select-Object -First 1; Return $(If($found){'Detected'}Else{'Check on run (Store apps)'}) }
             Default { Return 'Check on run' }
         }
     } Catch { Return 'Unavailable' }
@@ -2979,9 +3191,14 @@ Function New-InstallerAction {
         [string]$Name,
         [string]$Description,
         [bool]$Reversible,
-        [scriptblock]$Command
+        [scriptblock]$Command,
+        [ValidateSet('Any','Client','DesktopShell')][string]$Platform='Any'
     )
-    [pscustomobject]@{ Category=$Category; Id=$Id; Name=$Name; Description=$Description; Reversible=$Reversible; Command=$Command }
+    $skipReason = If ($Platform -eq 'Client' -and $script:InstallationType -like 'Server*') { 'Unavailable on Windows Server' }
+        ElseIf ($Platform -eq 'DesktopShell' -and $script:InstallationType -eq 'Server Core') { 'Requires Desktop Experience' }
+        ElseIf ($Id -in @('ClassicContextMenu','RemoveWidgets') -and $script:WindowsBuild -lt 22000) { 'Requires Windows 11' }
+        ElseIf ($Id -eq 'NewsTaskbar' -and !(Test-NewsAndInterestsPolicy)) { 'Requires Windows 10 feed policy support' }
+    [pscustomobject]@{ Category=$Category; Id=$Id; Name=$Name; Description=$Description; Reversible=$Reversible; Command=$Command; SkipReason=$skipReason }
 }
 
 Function Get-ActionCatalog {
@@ -2992,32 +3209,32 @@ Function Get-ActionCatalog {
         New-InstallerAction 'Hardware' 'DeviceHealth' 'Repair devices and missing drivers' 'Checks Plug and Play problems, matches available drivers to the current hardware, and reports unresolved devices.' $false { PnPDevices }
         New-InstallerAction 'Hardware' 'OEMInfo' 'Set OEM support information' 'Prefills detected values and lets you edit the manufacturer, support details, and logo.' $true { AddOEMInfo -Toggle Enable -Manufacturer $script:RunOptions.OEMManufacturer -SupportPhone $script:RunOptions.OEMSupportPhone -SupportURL $script:RunOptions.OEMSupportURL -Logo $script:RunOptions.OEMLogo }
         New-InstallerAction 'Software' 'BaseSoftware' 'Install / update common software' 'Installs common applications through WinGet first, with Chocolatey fallback. Java uses Eclipse Temurin, a free OpenJDK Java runtime.' $false { ChocoSoftware -Packages @($script:RunOptions.SoftwarePackages) -IncludeGpuDrivers ([bool]$script:RunOptions.InstallGpuDrivers) }
-        New-InstallerAction 'Software' 'OemSoftware' 'Install manufacturer support software' 'Detects Dell, Lenovo, or HP hardware and installs its update utility and prerequisites.' $false { Install-OemSoftware }
+        New-InstallerAction 'Software' 'OemSoftware' 'Install manufacturer support software' 'Detects Dell, Lenovo, or HP hardware and installs its update utility and prerequisites.' $false { Install-OemSoftware } -Platform Client
         New-InstallerAction 'Software' 'DefaultApps' 'Provision Chrome and Adobe defaults' 'Sets Chrome for web links and Adobe Reader for PDF files for every new Windows profile.' $true { Set-DefaultApplicationsForNewProfiles -Chrome ([bool]$script:RunOptions.SetChromeDefault) -AdobePdf ([bool]$script:RunOptions.SetAdobePdfDefault) }
         New-InstallerAction 'Software' 'AdGuard' 'Install AdGuard for Chrome and Edge' 'Offers AdGuard to current and future profiles. Each user can disable or remove it.' $true { Install-AdGuardBrowserPolicies -Chrome ([bool]$script:RunOptions.InstallAdGuardChrome) -Edge ([bool]$script:RunOptions.InstallAdGuardEdge) }
         New-InstallerAction 'Software' 'WindowsUpdates' 'Install Windows and driver updates' 'Runs PSWindowsUpdate and checks the configured Windows Update source for drivers.' $false { WindowUpdatesInstall }
-        New-InstallerAction 'Software' 'PhotoViewer' 'Restore classic Windows Photo Viewer' 'Registers classic Photo Viewer and common image associations.' $false { WindowsPhotoViewer -Restore Enable }
+        New-InstallerAction 'Software' 'PhotoViewer' 'Restore classic Windows Photo Viewer' 'Registers classic Photo Viewer and common image associations.' $false { WindowsPhotoViewer -Restore Enable } -Platform DesktopShell
         New-InstallerAction 'Software' 'RemoveBloatware' 'Remove bundled bloatware' 'Safely targets known consumer and promotional Store apps instead of removing unknown Windows components.' $false { RemoveBloatware }
         New-InstallerAction 'Software' 'RemoveMcAfee' 'Remove McAfee products' 'Runs registered McAfee and WebAdvisor uninstallers and removes provisioned McAfee Store packages.' $false { Remove-McAfeeProducts }
-        New-InstallerAction 'Software' 'RemoveWidgets' 'Remove Windows 11 Widgets' 'Uninstalls Windows Web Experience Pack on Windows 11.' $false { Win11Widgets -Status Disable }
+        New-InstallerAction 'Software' 'RemoveWidgets' 'Remove Windows 11 Widgets' 'Uninstalls Windows Web Experience Pack on Windows 11.' $false { Win11Widgets } -Platform Client
         New-InstallerAction 'System' 'TimeZone' 'Set time zone and NIST time source' 'Sets the selected US time zone and uses time.nist.gov to keep the Windows clock synchronized.' $true { setTimeZone -myTimeZone ([string]$script:RunOptions.TimeZone) }
-        New-InstallerAction 'System' 'PowerPlan' 'Set Windows power plan' 'Uses High Performance by default; Balanced remains available for laptops and Modern Standby systems.' $true { Set-PowerPlan -Plan ([string]$script:RunOptions.PowerPlan) }
+        New-InstallerAction 'System' 'PowerPlan' 'Set Windows power plan' 'Activates High Performance by default, or Balanced if selected. On a laptop, closing the lid while plugged in does nothing.' $true { Set-PowerPlan -Plan ([string]$script:RunOptions.PowerPlan) }
         New-InstallerAction 'System' 'IPv6' 'Prefer IPv4 while keeping IPv6 enabled' 'Uses Microsoft''s recommended prefix preference instead of disabling required Windows IPv6 components.' $true { PreferIPv4OverIPv6 }
-        New-InstallerAction 'System' 'DNS' 'Configure DNS provider' 'Defaults to Dynamic/DHCP for business networks; Cloudflare, Quad9, Google, and AdGuard DNS are optional.' $true { Set-DnsProvider -Provider ([string]$script:RunOptions.DnsProvider) }
+        New-InstallerAction 'System' 'DNS' 'Configure DNS provider' 'Preserves configured DNS on each adapter. An optional provider fills only empty IPv4-capable adapters.' $true { Param($backup) Set-DnsProvider -Provider ([string]$script:RunOptions.DnsProvider) -BackedUpInterfaces @($backup.Special | Where-Object { $_.Type -eq 'DnsServers' -and $_.AddressFamily -eq 'IPv4' } | ForEach-Object InterfaceGuid) }
         New-InstallerAction 'System' 'FastStartup' 'Disable Fast Startup' 'Turns off the hybrid shutdown cache that saves part of the Windows session. This gives each shutdown a clean boot and can prevent driver, update, dual-boot, and encrypted-disk problems.' $true { DisableFastStartup }
         New-InstallerAction 'System' 'LongPaths' 'Enable Win32 long paths' 'Removes the legacy MAX_PATH limit for compatible applications; some processes may require a restart.' $true { EnableLongPaths }
-        New-InstallerAction 'System' 'RestorePoints' 'Enable System Restore' 'Allows Windows to roll system files and settings back after a bad driver, update, or configuration change; reserves up to 10 GB for restore data.' $false { EnableRestorePoints -RestorePoints Enable; Set-ItemProperty -Path $script:RegistryPath -Name SystemRestorePointCreationFrequency -Value 1440 -Force }
+        New-InstallerAction 'System' 'RestorePoints' 'Enable System Restore' 'Allows Windows to roll system files and settings back after a bad driver, update, or configuration change; reserves up to 10 GB for restore data.' $false { EnableRestorePoints -RestorePoints Enable; Set-ItemProperty -Path $script:RegistryPath -Name SystemRestorePointCreationFrequency -Value 1440 -Force } -Platform Client
         New-InstallerAction 'System' 'F8BootMenu' 'Enable legacy F8 boot menu' 'Restores the older F8 startup shortcut for Safe Mode and advanced recovery options; it may slightly lengthen startup.' $false { F8BootMenu -Toggle Enable }
         New-InstallerAction 'System' 'RenameComputer' 'Rename this computer' 'Uses the entered name, or prompts in console mode when Windows still has a DESKTOP or WIN- name.' $true { GetComputerName -NewPCName ([string]$script:RunOptions.ComputerName) }
         New-InstallerAction 'Windows' 'AppSuggestions' 'Disable app suggestions and auto-install' 'Disables OEM, subscription, silent, and suggested app delivery.' $true { AppSuggestionAndInstallation -Toggle Disable }
-        New-InstallerAction 'Windows' 'StartSuggestions' 'Disable Start menu suggestions' 'Disables suggested content in Start.' $true { DisableShowSuggestions }
+        New-InstallerAction 'Windows' 'StartSuggestions' 'Disable Start menu suggestions' 'Disables suggested content in Start.' $true { DisableShowSuggestions } -Platform DesktopShell
         New-InstallerAction 'Windows' 'StoreAutoDownload' 'Block automatic Store app downloads' 'Stops Windows from automatically downloading promoted consumer apps while leaving manual Microsoft Store installs available.' $true { BlockAutoDownload -Toggle Enable }
-        New-InstallerAction 'Windows' 'AutoArrange' 'Auto-arrange desktop icons' 'Enables auto-arrange and align-to-grid.' $true { AutoArrange -enable $true }
+        New-InstallerAction 'Windows' 'AutoArrange' 'Auto-arrange desktop icons' 'Enables auto-arrange and align-to-grid.' $true { AutoArrange -enable $true } -Platform DesktopShell
         New-InstallerAction 'Windows' 'VerboseStatus' 'Enable verbose sign-in status' 'Shows detailed startup, sign-in, and shutdown status messages.' $true { EnableVerboseStatus -VerboseLoginStatus Enable }
         New-InstallerAction 'Windows' 'LoginAnimation' 'Disable first sign-in animation' 'Disables the first-logon welcome animation.' $true { LoginAnimation -Toggle Disable }
-        New-InstallerAction 'Windows' 'NewsTaskbar' 'Hide News and Interests' 'Disables the legacy News and Interests taskbar feed on supported Windows 10 editions.' $true { NewsAndInterestsTaskbar -Hide }
-        New-InstallerAction 'Windows' 'MeetNow' 'Hide Meet Now' 'Hides Meet Now through Explorer policy.' $true { RemoveMeetNow }
-        New-InstallerAction 'Windows' 'ClassicContextMenu' 'Use classic Windows 10 context menu' 'Restores the full Windows 10-style context menu on Windows 11.' $true { RevertContextMenuW11 -RestoreMenu Enable }
+        New-InstallerAction 'Windows' 'NewsTaskbar' 'Hide News and Interests' 'Disables the legacy News and Interests taskbar feed on supported Windows 10 editions.' $true { NewsAndInterestsTaskbar -Hide } -Platform Client
+        New-InstallerAction 'Windows' 'MeetNow' 'Hide Meet Now' 'Hides Meet Now through Explorer policy.' $true { RemoveMeetNow } -Platform DesktopShell
+        New-InstallerAction 'Windows' 'ClassicContextMenu' 'Use classic Windows 10 context menu' 'Configures both classic menu entries for Windows 11. Explorer restarts. Windows updates can change support.' $true { Param($backup,$refreshLater) RevertContextMenuW11 -RefreshLater $refreshLater } -Platform Client
         New-InstallerAction 'Windows' 'UpdateHours' 'Set Windows Update active hours' 'Sets the hours when Windows should avoid automatic restarts. Leave both fields blank to retain this tool''s 8 PM through 5 AM default.' $true { SetWindowsUpdateHours -startTime (Resolve-UpdateActiveHour -Value $script:RunOptions.UpdateActiveHoursStart -Default 20) -endTime (Resolve-UpdateActiveHour -Value $script:RunOptions.UpdateActiveHoursEnd -Default 5) }
         New-InstallerAction 'Windows' 'LockNetwork' 'Show network control on lock screen' 'Allows network selection on the lock screen.' $true { ShowNetworkOnScreen -ShowNetworkOnScreen Show }
         New-InstallerAction 'Windows' 'LockShutdown' 'Show shutdown control on lock screen' 'Allows shutdown from the lock screen.' $true { ShowShutdownOnLockScreen -ShowShutdownOnLockScreen Show }
@@ -3029,21 +3246,21 @@ Function Get-ActionCatalog {
         New-InstallerAction 'Privacy' 'PrivacyLocation' 'Disable Windows location access' 'Denies Windows location capability by default; omit this option when business workflows require location services.' $true { Set-PrivacySetting Location }
         New-InstallerAction 'Optional' 'WindowsAI' 'Disable/remove Windows AI features' 'Opt-in, business-safe subset inspired by RemoveWindowsAI: applies Copilot, Recall, Edge, and Notepad policies, with optional Copilot Appx removal. It does not delete CBS packages, Defender components, system files, or scheduled tasks.' $false { Disable-WindowsAIFeatures -WindowsPolicies ([bool]$script:RunOptions.DisableWindowsAIPolicies) -EdgePolicies ([bool]$script:RunOptions.DisableEdgeAIPolicies) -NotepadPolicy ([bool]$script:RunOptions.DisableNotepadAI) -RemoveCopilotPackages ([bool]$script:RunOptions.RemoveCopilotPackages) }
         New-InstallerAction 'Interface' 'AppsSmartScreen' 'Keep Microsoft Defender SmartScreen enabled' 'Warns about unrecognized downloaded applications instead of removing this security layer.' $true { Invoke-WindowsInterfaceTweak -Options AppsSmartScreen }
-        New-InstallerAction 'Interface' 'ControlPanelView' 'Use large icons in Control Panel' 'Opens Control Panel to all items with large icons.' $true { Invoke-WindowsInterfaceTweak -Options ControlPanelView }
-        New-InstallerAction 'Interface' 'SeparateExplorer' 'Launch folders in separate processes' 'Improves Explorer isolation at the cost of a little memory.' $true { Invoke-WindowsInterfaceTweak -Options FoldersLaunchSeparateProcess }
+        New-InstallerAction 'Interface' 'ControlPanelView' 'Use large icons in Control Panel' 'Opens Control Panel to all items with large icons.' $true { Invoke-WindowsInterfaceTweak -Options ControlPanelView } -Platform DesktopShell
+        New-InstallerAction 'Interface' 'SeparateExplorer' 'Launch folders in separate processes' 'Improves Explorer isolation at the cost of a little memory.' $true { Invoke-WindowsInterfaceTweak -Options FoldersLaunchSeparateProcess } -Platform DesktopShell
         New-InstallerAction 'Interface' 'NumLock' 'Enable Num Lock at startup' 'Enables Num Lock for the default sign-in profile.' $true { Invoke-WindowsInterfaceTweak -Options NumLock }
-        New-InstallerAction 'Interface' 'ExplorerThisPC' 'Open File Explorer to This PC' 'Changes the default Explorer landing page.' $true { Invoke-WindowsInterfaceTweak -Options OpenFileExplorerTo }
-        New-InstallerAction 'Interface' 'FileExtensions' 'Show file name extensions' 'Shows known file extensions in File Explorer for clearer file identification.' $true { ShowFileExtensions }
+        New-InstallerAction 'Interface' 'ExplorerThisPC' 'Open File Explorer to This PC' 'Changes the default Explorer landing page.' $true { Invoke-WindowsInterfaceTweak -Options OpenFileExplorerTo } -Platform DesktopShell
+        New-InstallerAction 'Interface' 'FileExtensions' 'Show file name extensions' 'Shows known file extensions in File Explorer for clearer file identification.' $true { ShowFileExtensions } -Platform DesktopShell
         New-InstallerAction 'Interface' 'NetworkPower' 'Keep network adapters powered' 'Prevents Windows from powering off supported network adapters to save energy, which can help with dropped connections and wake-from-sleep issues.' $false { Invoke-WindowsInterfaceTweak -Options PCTurnOffDevice }
-        New-InstallerAction 'Interface' 'PeopleTaskbar' 'Hide People on the taskbar' 'Hides the legacy People taskbar button.' $true { Invoke-WindowsInterfaceTweak -Options PeopleTaskbar }
-        New-InstallerAction 'Interface' 'TaskView' 'Hide Task View button' 'Hides Task View from the taskbar.' $true { Invoke-WindowsInterfaceTweak -Options TaskViewButton }
-        New-InstallerAction 'Interface' 'ThisPCDesktop' 'Show This PC on the desktop' 'Shows the This PC desktop icon.' $true { Invoke-WindowsInterfaceTweak -Options ThisPC }
-        New-InstallerAction 'Interface' 'InkWorkspace' 'Hide Windows Ink Workspace' 'Hides the Windows Ink Workspace button.' $true { Invoke-WindowsInterfaceTweak -Options WindowsInkWorkspace }
+        New-InstallerAction 'Interface' 'PeopleTaskbar' 'Hide People on the taskbar' 'Hides the legacy People taskbar button.' $true { Invoke-WindowsInterfaceTweak -Options PeopleTaskbar } -Platform DesktopShell
+        New-InstallerAction 'Interface' 'TaskView' 'Hide Task View button' 'Hides Task View from the taskbar.' $true { Invoke-WindowsInterfaceTweak -Options TaskViewButton } -Platform DesktopShell
+        New-InstallerAction 'Interface' 'ThisPCDesktop' 'Show This PC on the desktop' 'Shows the This PC desktop icon.' $true { Invoke-WindowsInterfaceTweak -Options ThisPC } -Platform DesktopShell
+        New-InstallerAction 'Interface' 'InkWorkspace' 'Hide Windows Ink Workspace' 'Hides the Windows Ink Workspace button.' $true { Invoke-WindowsInterfaceTweak -Options WindowsInkWorkspace } -Platform DesktopShell
         New-InstallerAction 'Interface' 'DefaultPrinter' 'Stop Windows managing the default printer' 'Keeps the user-selected default printer.' $true { Invoke-WindowsInterfaceTweak -Options WindowsManageDefaultPrinter }
         New-InstallerAction 'Interface' 'SilentApps' 'Disable silent suggested-app installs' 'Disables silent installation of suggested apps.' $true { Invoke-WindowsInterfaceTweak -Options AppsSilentInstalling }
         New-InstallerAction 'Maintenance' 'StorageSense' 'Enable monthly Storage Sense cleanup' 'Uses the supported Windows policy to clean temporary files monthly.' $true { Invoke-WindowsInterfaceTweak -Options StorageSense }
         New-InstallerAction 'Maintenance' 'ComponentCleanup' 'Start Windows component cleanup' 'Runs Windows built-in servicing cleanup to remove superseded update components and reclaim disk space; it can take several minutes.' $false { Invoke-WindowsInterfaceTweak -Options ComponentCleanup }
-        New-InstallerAction 'Maintenance' 'RefreshExplorer' 'Restart Windows Explorer' 'Refreshes settings that require Explorer to restart.' $false { Stop-Process -Name explorer -Force -ErrorAction SilentlyContinue; Start-Process explorer.exe }
+        New-InstallerAction 'Maintenance' 'RefreshExplorer' 'Restart Windows Explorer' 'Refreshes settings that require Explorer to restart.' $false { Restart-CurrentExplorer } -Platform DesktopShell
         New-InstallerAction 'Repair' 'RepairSystemFiles' 'Repair Windows system files' 'Runs DISM component-store repair followed by System File Checker.' $false { Repair-SystemFiles }
         New-InstallerAction 'Repair' 'RepairWindowsUpdate' 'Reset Windows Update components' 'Stops update services, preserves the existing caches as timestamped backups, restarts services, and starts a new scan.' $false { Repair-WindowsUpdate }
         New-InstallerAction 'Repair' 'RepairNetwork' 'Reset the Windows network stack' 'Flushes DNS and resets Winsock and TCP/IP; a restart is recommended afterward.' $false { Repair-NetworkStack }
@@ -3172,12 +3389,21 @@ Function New-SettingsBackup {
         }
     }
     If ($ActionIds -contains 'PowerPlan') {
-        $activeScheme = (powercfg /getactivescheme | Out-String)
-        If ($LASTEXITCODE -eq 0 -and $activeScheme -match '[0-9a-fA-F-]{36}') {
-            $specialEntries.Add([pscustomobject]@{ ActionId='PowerPlan'; Type='PowerScheme'; Value=$Matches[0] })
-        } Else {
-            If (!$AllowPartial) { Throw 'Windows did not return the active power plan for backup.' }
-            Write-Warning "[$(timeStamp)] Skipping Power Plan. Windows did not return the active scheme."
+        Try {
+            $activeScheme = & powercfg.exe /getactivescheme | Out-String
+            If ($LASTEXITCODE -ne 0 -or $activeScheme -notmatch '[0-9a-fA-F-]{36}') { Throw 'Windows did not return the active power plan for backup.' }
+            $entry = [ordered]@{ ActionId='PowerPlan'; Type='PowerScheme'; Value=$Matches[0] }
+            If (Test-SystemLid) {
+                $scheme = Get-SetupPowerScheme $script:RunOptions.PowerPlan
+                $entry.LidScheme = $scheme.Target
+                $entry.LidSchemeWasNew = $scheme.Create
+                $source = If ($scheme.Create) { $scheme.Template } Else { $scheme.Target }
+                $entry.AcLidIndex = Get-PluggedInLidAction $source
+            }
+            $specialEntries.Add([pscustomobject]$entry)
+        } Catch {
+            If (!$AllowPartial) { Throw }
+            Write-Warning "[$(timeStamp)] Skipping Power Plan. $($_.Exception.Message)"
             $ActionIds = @($ActionIds | Where-Object { $_ -ne 'PowerPlan' })
         }
     }
@@ -3186,16 +3412,15 @@ Function New-SettingsBackup {
     }
     If ($ActionIds -contains 'DNS') {
         Try {
-            ForEach ($adapter in @(Get-NetAdapter -ErrorAction Stop | Where-Object Status -EQ Up)) {
-                $guid = ([guid]$adapter.InterfaceGuid).ToString('B')
-                ForEach ($family in @('IPv4','IPv6')) {
-                    $protocol = If ($family -eq 'IPv4') { 'Tcpip' } Else { 'Tcpip6' }
-                    $path = "HKLM:\SYSTEM\CurrentControlSet\Services\$protocol\Parameters\Interfaces\$guid"
-                    Try { $settings = Get-ItemProperty -LiteralPath $path -ErrorAction Stop }
-                    Catch [System.Management.Automation.ItemNotFoundException] { $settings = $null }
-                    # Only explicitly configured addresses should be static after restore. DHCP leases can change.
-                    $servers = @($settings.NameServer -split '[,;\s]+' | Where-Object { $_ })
-                    $specialEntries.Add([pscustomobject]@{ ActionId='DNS'; Type='DnsServers'; InterfaceGuid=$guid; InterfaceIndex=$adapter.InterfaceIndex; AddressFamily=$family; Value=$servers })
+            If (!$AllowPartial -or $script:RunOptions.DnsProvider -ne 'Dynamic') {
+                ForEach ($nic in Get-DnsSetupInterface) {
+                    If ($AllowPartial -and $nic.Configured) { Continue }
+                    ForEach ($row in $nic.Rows) {
+                        $family = If ($row.AddressFamily -eq 2) { 'IPv4' } ElseIf ($row.AddressFamily -eq 23) { 'IPv6' } Else { Continue }
+                        If ($AllowPartial -and $family -ne 'IPv4') { Continue }
+                        $servers = @($nic.Static[$family] -split '[,;\s]+' | Where-Object { $_ })
+                        $specialEntries.Add([pscustomobject]@{ ActionId='DNS'; Type='DnsServers'; InterfaceGuid=$nic.Guid; InterfaceIndex=$row.InterfaceIndex; AddressFamily=$family; Value=$servers })
+                    }
                 }
             }
         } Catch {
@@ -3205,9 +3430,14 @@ Function New-SettingsBackup {
         }
     }
     If ($ActionIds -contains 'ClassicContextMenu') {
-        $contextPath = 'HKCU:\Software\Classes\CLSID\{86ca1aa0-34aa-4e8b-a509-50c905bae2a2}\InprocServer32'
-        $contextKey = Get-Item -LiteralPath $contextPath -ErrorAction SilentlyContinue
-        $specialEntries.Add([pscustomobject]@{ ActionId='ClassicContextMenu'; Type='ContextMenu'; Exists=($null -ne $contextKey); Value=$(If($contextKey){$contextKey.GetValue('')}Else{$null}) })
+        Try {
+            $menu = @(Get-MenuSettings)
+            ForEach ($entry in $menu) { $specialEntries.Add($entry) }
+        } Catch {
+            If (!$AllowPartial) { Throw }
+            Write-Warning "Context menu backup failed: $($_.Exception.Message)"
+            $ActionIds = @($ActionIds | Where-Object { $_ -ne 'ClassicContextMenu' })
+        }
     }
     If ($ActionIds -contains 'DefaultApps') {
         $associationBackup = Join-Path $script:BackupRoot ("DefaultAssociations-{0}.xml" -f [guid]::NewGuid().ToString('N'))
@@ -3232,8 +3462,12 @@ Function New-SettingsBackup {
         Computer = $env:COMPUTERNAME
         User = [Environment]::UserName
         Actions = @($ActionIds)
-        Registry = $registryEntries.ToArray()
-        Special = $specialEntries.ToArray()
+        Registry = @($registryEntries | Where-Object { $_.ActionId -in $ActionIds })
+        Special = @($specialEntries | Where-Object { $_.ActionId -in $ActionIds })
+    }
+    If (!$backup.Registry.Count -and !$backup.Special.Count) {
+        If (!$AllowPartial) { Throw 'The selection has no settings to back up.' }
+        Return $backup
     }
     $path = Join-Path $script:BackupRoot ("Settings-{0}-{1}.json" -f (Get-Date -Format 'yyyy-MM-dd_HH.mm.ss'),[guid]::NewGuid().ToString('N').Substring(0,8))
     $backup | ConvertTo-Json -Depth 8 | Set-Content -LiteralPath $path -Encoding UTF8
@@ -3254,9 +3488,10 @@ Function Restore-SettingsBackup {
     $resolvedPath = (Resolve-Path -LiteralPath $Path -ErrorAction Stop).Path
     $backup = Get-Content -LiteralPath $resolvedPath -Raw -ErrorAction Stop | ConvertFrom-Json -ErrorAction Stop
     If ($backup.SchemaVersion -ne 1) { Throw "Unsupported backup schema [$($backup.SchemaVersion)]." }
-    If (!$ActionIds -or $ActionIds.Count -eq 0) { $ActionIds = @($backup.Actions) }
+    If ($null -eq $ActionIds) { $ActionIds = @($backup.Actions) }
 
     $ActionIds = @($ActionIds | Where-Object { $_ -in $backup.Actions })
+    If (!$ActionIds.Count) { Throw 'The backup contains none of the selected actions.' }
     $specs = Get-RegistryBackupSpecs
     $allowed = @{}
     ForEach ($actionId in $ActionIds) {
@@ -3267,6 +3502,7 @@ Function Restore-SettingsBackup {
         }
     }
 
+    $restored = 0
     ForEach ($entry in $backup.Registry) {
         If ($ActionIds -notcontains $entry.ActionId -or !$allowed.ContainsKey("$($entry.ActionId)|$($entry.Path)|$($entry.Name)")) { Continue }
         If ($entry.Exists) {
@@ -3285,6 +3521,7 @@ Function Restore-SettingsBackup {
                 Remove-ItemProperty -LiteralPath $entry.Path -Name $entry.Name -Force -ErrorAction Stop
             }
         }
+        $restored++
         Write-Host "[$(timeStamp)] Restored [$($entry.ActionId)] $($entry.Name)." -ForegroundColor Gray
     }
 
@@ -3301,6 +3538,20 @@ Function Restore-SettingsBackup {
             }
             'PowerScheme' {
                 $scheme = [guid]::ParseExact([string]$entry.Value,'D')
+                If ($null -ne $entry.AcLidIndex) {
+                    $lidScheme = [guid]::ParseExact([string]$entry.LidScheme,'D')
+                    If ([string]$entry.AcLidIndex -notmatch '^[0-3]$') { Throw 'Invalid AC lid action in power plan backup.' }
+                    $exists = $true
+                    If ($entry.LidSchemeWasNew) {
+                        $plans = & powercfg.exe /list | Out-String
+                        If ($LASTEXITCODE -ne 0) { Throw 'Could not list power plans for restore.' }
+                        $exists = $plans -match $lidScheme.ToString()
+                    }
+                    If ($exists -and (Get-PluggedInLidAction $lidScheme.ToString()) -ne [int]$entry.AcLidIndex) {
+                        & powercfg.exe /setacvalueindex $lidScheme.ToString() SUB_BUTTONS LIDACTION ([int]$entry.AcLidIndex) | Out-Null
+                        If ($LASTEXITCODE -ne 0) { Throw "Could not restore plugged-in lid behavior (exit $LASTEXITCODE)." }
+                    }
+                }
                 & powercfg.exe /setactive $scheme.ToString() | Out-Null
                 If ($LASTEXITCODE -ne 0) { Throw "Could not restore the power plan (exit $LASTEXITCODE)." }
             }
@@ -3324,15 +3575,8 @@ Function Restore-SettingsBackup {
                 Else { Set-DnsClientServerAddress -InputObject $adapter -ResetServerAddresses -ErrorAction Stop }
             }
             'ContextMenu' {
-                $contextPath = 'HKCU:\Software\Classes\CLSID\{86ca1aa0-34aa-4e8b-a509-50c905bae2a2}\InprocServer32'
-                If ($entry.Exists) { Initialize-RegistryKey $contextPath }
-                If ($entry.Exists -and $null -ne $entry.Value) {
-                    Set-Item -LiteralPath $contextPath -Value $entry.Value
-                } ElseIf (Test-Path -LiteralPath $contextPath) {
-                    Remove-ItemProperty -LiteralPath $contextPath -Name '(default)' -ErrorAction SilentlyContinue
-                    $key = Get-Item -LiteralPath $contextPath
-                    If (!$entry.Exists -and $key.ValueCount -eq 0 -and $key.SubKeyCount -eq 0) { Remove-Item -LiteralPath $contextPath }
-                }
+                Set-MenuSetting $entry
+                Write-Host "[$(timeStamp)] Reload Explorer or sign out to see the restored menu."
             }
             'DefaultAssociations' {
                 $restorePath = Join-Path $script:BackupRoot ("Restore-DefaultAssociations-{0}.xml" -f [guid]::NewGuid().ToString('N'))
@@ -3346,13 +3590,15 @@ Function Restore-SettingsBackup {
                 }
             }
         }
+        $restored++
         Write-Host "[$(timeStamp)] Restored [$($entry.ActionId)]." -ForegroundColor Gray
     }
+    If (!$restored) { Throw 'No supported settings were found for the selected actions in this backup.' }
 }
 
 Function Resolve-ActionSelection {
     Param ([object[]]$Catalog,[string[]]$Requested,[ValidateSet('Full','Minimal','Custom')][string]$PresetName = 'Full')
-    If (!$Requested -or $Requested.Count -eq 0) {
+    If ($null -eq $Requested) {
         $presetIds = @(Get-PresetActionIds -Catalog $Catalog -Name $PresetName)
         If (!$presetIds) { Throw 'The Custom preset requires one or more action IDs through -Actions.' }
         Return @($Catalog | Where-Object Id -In $presetIds)
@@ -3366,29 +3612,46 @@ Function Resolve-ActionSelection {
 
 Function Invoke-InstallerActions {
     Param ([object[]]$SelectedActions)
-    $ids = @($SelectedActions.Id)
+    $applicable = @($SelectedActions | Where-Object { !$_.SkipReason })
     $backup = $null
-    Try { $backup = New-SettingsBackup -ActionIds $ids -AllowPartial }
-    Catch { Write-Warning "[$(timeStamp)] Settings backup failed: $($_.Exception.Message)" }
-    If (@($SelectedActions | Where-Object Category -NE 'Diagnostics').Count) { New-DailyRestorePoint }
+    $refreshLater = $applicable.Id -contains 'RefreshExplorer'
+    If ($applicable.Count) {
+        Try { $backup = New-SettingsBackup -ActionIds @($applicable.Id) -AllowPartial }
+        Catch { Write-Warning "[$(timeStamp)] Settings backup failed: $($_.Exception.Message)" }
+    }
+    If ($script:InstallationType -notlike 'Server*' -and @($applicable | Where-Object { $_.Category -ne 'Diagnostics' -and $_.Id -ne 'Weather' }).Count) { New-DailyRestorePoint }
+    $skipped = 0
+    $timings = [Collections.Generic.List[string]]::new()
     $completed = 0
     $failed = [Collections.Generic.List[string]]::new()
     ForEach ($action in $SelectedActions) {
         Write-Host "`n[$(timeStamp)] === $($action.Name) ===" -ForegroundColor Cyan
+        $timer = [Diagnostics.Stopwatch]::StartNew()
+        $outcome = 'Completed'
         $previousErrorAction = $ErrorActionPreference
         Try {
+            If ($action.SkipReason) {
+                $skipped++
+                $outcome = "Skipped ($($action.SkipReason))"
+                Write-Host "[$(timeStamp)] $outcome." -ForegroundColor Gray
+                Continue
+            }
             $ErrorActionPreference = 'Stop'
-            If ($action.Reversible -and $action.Id -notin $backup.Actions) { Throw 'Required settings backup is unavailable. No changes were applied for this action.' }
-            & $action.Command | Out-Host
+            If (($action.Reversible -or $action.Id -eq 'WindowsAI') -and $action.Id -notin $backup.Actions) { Throw 'Required settings backup is unavailable. No changes were applied for this action.' }
+            & $action.Command $backup $refreshLater | Out-Host
             $completed++
         } Catch {
+            $outcome = 'Failed'
             $failed.Add([string]$action.Name)
             Write-Host "[$(timeStamp)] $($action.Name) failed: $($_.Exception.Message.Trim())" -ForegroundColor Red
         } Finally {
             $ErrorActionPreference = $previousErrorAction
+            $timer.Stop()
+            $timings.Add(('{0:hh\:mm\:ss\.fff}  {1}  {2}' -f $timer.Elapsed,$action.Name,$outcome))
         }
     }
-    Write-Host "`n[$(timeStamp)] Action summary: $completed completed, $($failed.Count) failed." -ForegroundColor $(If($failed.Count){'Yellow'}Else{'Green'})
+    Write-Host "`n[$(timeStamp)] Action summary: $completed completed, $skipped skipped, $($failed.Count) failed." -ForegroundColor $(If($failed.Count){'Yellow'}Else{'Green'})
+    ForEach ($row in $timings) { Write-Host $row }
     If ($failed.Count) { Write-Warning "[$(timeStamp)] Failed actions: $($failed -join ', ')" }
     Return $failed.Count
 }
@@ -3446,12 +3709,12 @@ Function Show-InstallerGui {
         If ($logoImage) { $eventArgs.Graphics.DrawImage($logoImage,[Drawing.Rectangle]::new(0,0,$sender.Width,$sender.Height)) }
         ElseIf ($appIcon) { $eventArgs.Graphics.DrawIcon($appIcon,[Drawing.Rectangle]::new(4,4,$sender.Width-8,$sender.Height-8)) }
     })
-    $title = [Windows.Forms.Label]@{ Text=$script:AppName; AutoSize=$true; Font=[Drawing.Font]::new('Segoe UI Semibold',22); Location=[Drawing.Point]::new(98,17) }
+    $title = [Windows.Forms.Label]@{ Text=$script:AppName; AutoSize=$true; Font=[Drawing.Font]::new('Segoe UI Semibold',22); Location=[Drawing.Point]::new(98,10) }
     $hash = Get-InstallerFingerprint
     $fingerprint = If ($hash.Length -eq 64) { $hash.Substring(0,12) } Else { $hash }
     $artifact = [IO.Path]::GetExtension($script:InstallerPath).TrimStart('.').ToUpperInvariant()
-    $versionLabel = [Windows.Forms.Label]@{ Text="v$($script:AppVersion) by Hor318   ·   $artifact SHA-256 $fingerprint"; AutoSize=$true; Font=[Drawing.Font]::new('Segoe UI Semibold',9); Location=[Drawing.Point]::new(101,56) }
-    $subtitle = [Windows.Forms.Label]@{ Text='Select an option to customize it'; AutoSize=$true; Location=[Drawing.Point]::new(101,76) }
+    $versionLabel = [Windows.Forms.Label]@{ Text="v$($script:AppVersion) by Hor318   ·   $artifact SHA-256 $fingerprint"; AutoSize=$true; Font=[Drawing.Font]::new('Segoe UI Semibold',9); Location=[Drawing.Point]::new(101,0) }
+    $subtitle = [Windows.Forms.Label]@{ Text='Select an option to customize it'; AutoSize=$true; Location=[Drawing.Point]::new(101,0) }
     $header.Controls.AddRange(@($logo,$title,$versionLabel,$subtitle))
 
     $support = [Windows.Forms.FlowLayoutPanel]@{ Dock='Right'; Width=310; FlowDirection='LeftToRight'; Padding=[Windows.Forms.Padding]::new(0,16,0,0) }
@@ -3476,8 +3739,10 @@ Function Show-InstallerGui {
     $initialIds = @(Get-PresetActionIds -Catalog $Catalog -Name $InitialPreset)
     $mainCatalog = @($Catalog | Where-Object Category -NE 'Repair')
     ForEach ($action in $mainCatalog) {
-        $grid.Rows.Add(($action.Id -in $initialIds),$action.Category,$action.Name,$action.Description,'',$(If($action.Reversible){'Yes'}Else{'No'}),$action.Id) | Out-Null
+        $index = $grid.Rows.Add(($action.Id -in $initialIds),$action.Category,$action.Name,$action.Description,'',$(If($action.Reversible){'Yes'}Else{'No'}),$action.Id)
+        $grid.Rows[$index].Tag = $action.SkipReason
     }
+    $grid.Sort($grid.Columns['Option'],[ComponentModel.ListSortDirection]::Ascending)
     $grid.Add_CurrentCellDirtyStateChanged({ If ($grid.IsCurrentCellDirty) { $grid.CommitEdit([Windows.Forms.DataGridViewDataErrorContexts]::Commit) } })
 
     # Set size-dependent splitter properties after WinForms has laid out the control.
@@ -3510,7 +3775,7 @@ Function Show-InstallerGui {
         ForEach($card in $repairCards.Controls){
             $card.Width=$cardWidth
             $runControl=$card.Controls | Where-Object {$_ -is [Windows.Forms.Button]} | Select-Object -First 1
-            $descriptionControl=$card.Controls | Where-Object {$_ -is [Windows.Forms.Label] -and !$_.Font.Bold} | Select-Object -First 1
+            $descriptionControl=$card.Controls | Where-Object {$_ -is [Windows.Forms.Label] -and !$_.AutoSize} | Select-Object -First 1
             If($runControl){$runControl.Left=$card.Width-$runControl.Width-18}
             If($descriptionControl -and $runControl){$descriptionControl.Width=[Math]::Max(300,$runControl.Left-34)}
         }
@@ -3638,7 +3903,8 @@ Function Show-InstallerGui {
     }
 
     $getSelectedIds = {
-        @($grid.Rows | Where-Object { $_.Cells['Selected'].Value -eq $true } | ForEach-Object { [string]$_.Cells['Id'].Value })
+        $checkedIds = @($grid.Rows | Where-Object { $_.Cells['Selected'].Value -eq $true } | ForEach-Object { [string]$_.Cells['Id'].Value })
+        $mainCatalog | Where-Object Id -In $checkedIds | ForEach-Object Id
     }
 
     Function Add-DetailLabel {
@@ -3684,7 +3950,7 @@ Function Show-InstallerGui {
         $button.FlatAppearance.BorderSize=0
         $button.FlatAppearance.MouseOverBackColor=[Drawing.Color]::FromArgb(59,130,246)
         $button.FlatAppearance.MouseDownBackColor=[Drawing.Color]::FromArgb(29,78,216)
-        $button.Enabled = !($script:ActiveChild -and !$script:ActiveChild.HasExited)
+        $button.Enabled = !$script:ActiveChild
         $button.Add_Click({ Param($sender,$eventArgs) & $runSingleActionById ([string]$sender.Tag) })
         $detailsFlow.Controls.Add($button)
     }
@@ -3694,7 +3960,8 @@ Function Show-InstallerGui {
             $detailsWidth=If($ActionId -eq 'Weather'){[Math]::Min(760,$split.ClientSize.Width-360)}Else{360}
             $split.SplitterDistance=[Math]::Max(360,$split.ClientSize.Width-$detailsWidth)
         }
-        $detailsFlow.SuspendLayout(); $detailsFlow.Controls.Clear()
+        $detailsFlow.SuspendLayout()
+        While ($detailsFlow.Controls.Count) { $detailsFlow.Controls[0].Dispose() }
         $action = $Catalog | Where-Object Id -EQ $ActionId | Select-Object -First 1
         $details.Text = 'Option details'
         $detailsTitle.Text = If ($action) { $action.Name } Else { 'Select an option' }
@@ -3738,7 +4005,7 @@ Function Show-InstallerGui {
                 $combo.SelectedItem = If ($script:RunOptions.PowerPlan -eq 'Balanced') { 'Balanced' } Else { 'High Performance' }
                 $combo.Add_SelectedIndexChanged({ Param($sender,$eventArgs) If($sender.SelectedItem){$script:RunOptions.PowerPlan=([string]$sender.SelectedItem -replace ' ','')} })
                 $detailsFlow.Controls.Add($combo)
-                Add-DetailLabel 'High Performance is the project default. Balanced remains available for laptops and Modern Standby devices.'
+                Add-DetailLabel 'Setup activates the selected plan first, then sets plugged-in lid close to Do nothing on devices with a lid switch. Battery lid behavior is preserved.'
             }
             'TimeZone' {
                 Add-DetailLabel 'US time zone:'
@@ -3760,7 +4027,7 @@ Function Show-InstallerGui {
                 $combo.SelectedItem = [string]$script:RunOptions.DnsProvider
                 $combo.Add_SelectedIndexChanged({ Param($sender,$eventArgs) If($sender.SelectedItem){$script:RunOptions.DnsProvider=[string]$sender.SelectedItem} })
                 $detailsFlow.Controls.Add($combo)
-                Add-DetailLabel 'Dynamic uses DHCP and is the default for domain and business networks.'
+                Add-DetailLabel 'Dynamic preserves current DNS and leaves empty adapters on automatic DNS. An optional provider fills only adapters with no IPv4 or IPv6 DNS settings.'
             }
             'DiagnosticsReport' {
                 Add-DetailTextBox 'Export folder' 'ReportOutputPath'
@@ -3795,7 +4062,7 @@ Function Show-InstallerGui {
             'AdGuard' {
                 Add-DetailCheckbox 'Install AdGuard in Google Chrome' ([bool]$script:RunOptions.InstallAdGuardChrome) 'InstallAdGuardChrome' ''
                 Add-DetailCheckbox 'Install AdGuard in Microsoft Edge' ([bool]$script:RunOptions.InstallAdGuardEdge) 'InstallAdGuardEdge' ''
-                Add-DetailLabel 'Machine policy applies to current and future browser profiles. Policy-installed extensions cannot be removed by standard users.'
+                Add-DetailLabel 'Each user can enable or remove AdGuard in their browser profile. Organization policies still apply.'
             }
             'WindowsAI' {
                 Add-DetailCheckbox 'Disable Windows Copilot, Recall, Click to Do, and agent policies' ([bool]$script:RunOptions.DisableWindowsAIPolicies) 'DisableWindowsAIPolicies' ''
@@ -3806,7 +4073,9 @@ Function Show-InstallerGui {
             }
             Default { Add-DetailLabel 'This option has no additional settings.' }
         }
-        If ($action) {
+        If ($action.SkipReason) {
+            Add-DetailLabel $action.SkipReason
+        } ElseIf ($action) {
             $runText = If ($ActionId -eq 'DiagnosticsReport') { 'Run hardware report now  ›' } Else { 'Run this option now  ›' }
             Add-DetailRunButton -Text $runText -ActionId $ActionId
         }
@@ -3815,10 +4084,11 @@ Function Show-InstallerGui {
 
     $refreshRowState = {
         Param ([Windows.Forms.DataGridViewRow]$Row)
-        $stateValue = Get-ActionState -ActionId ([string]$Row.Cells['Id'].Value)
+        $stateValue = Get-ActionState -ActionId ([string]$Row.Cells['Id'].Value) -SkipReason $Row.Tag
+        $Row.Cells['State'].ToolTipText = $stateValue
         $color = Switch -Regex ($stateValue) {
             '^(Applied|Ready|Clean|Dynamic)' { [Drawing.Color]::FromArgb(34,197,94); Break }
-            '^(Partial|Managed|Needs input|Check on run|Unavailable)' { [Drawing.Color]::FromArgb(245,158,11); Break }
+            '^(Partial|Managed|Needs input|Check on run|Unavailable|Requires)' { [Drawing.Color]::FromArgb(245,158,11); Break }
             '^(Not applied|Missing|Detected|Different)' { [Drawing.Color]::FromArgb(239,68,68); Break }
             Default { [Drawing.Color]::FromArgb(148,163,184) }
         }
@@ -3943,6 +4213,7 @@ Function Show-InstallerGui {
             If ($script:ActiveChild.HasExited) {
                 $exitCode=$script:ActiveChild.ExitCode
                 $script:GuiExitCode=$exitCode
+                If (!$exitCode -and $script:ActiveOperationLabel -eq 'Settings backup') { $script:SelectedBackupPath=$null }
                 $status.Text = "$($script:ActiveOperationLabel) finished with exit code $exitCode. Live states refreshed."
                 $logButton.Enabled = [IO.File]::Exists($script:GuiLogPath)
                 If (!$logButton.Enabled) { $status.Text += ' No transcript was created.' }
@@ -3960,8 +4231,9 @@ Function Show-InstallerGui {
     })
 
     $backupButton.Add_Click({
-        $ids = & $getSelectedIds
+        $ids = @(& $getSelectedIds)
         If (!$ids) { [Windows.Forms.MessageBox]::Show('Select at least one option first.',$script:AppName) | Out-Null; Return }
+        If ($script:ActiveChild) { Return }
         $settingsPath=New-RunOptionsFile
         & $startGuiOperation @('-Actions',($ids -join ','),'-SettingsFile',$settingsPath,'-BackupOnly','-NoReboot') 'Settings backup' $ids
     })
@@ -3969,7 +4241,10 @@ Function Show-InstallerGui {
         $source = If ($script:SelectedBackupPath) { $script:SelectedBackupPath } Else { Get-LatestBackup }
         If (!$source) { [Windows.Forms.MessageBox]::Show('No temporary backup exists yet.',$script:AppName) | Out-Null; Return }
         $dialog = [Windows.Forms.SaveFileDialog]@{ Filter='New Computer Install backup (*.json)|*.json'; FileName=[IO.Path]::GetFileName($source) }
-        If ($dialog.ShowDialog() -eq 'OK') { Copy-Item -LiteralPath $source -Destination $dialog.FileName -Force; $status.Text="Exported: $($dialog.FileName)" }
+        If ($dialog.ShowDialog() -eq 'OK') {
+            Try { Copy-Item -LiteralPath $source -Destination $dialog.FileName -Force -ErrorAction Stop; $status.Text="Exported: $($dialog.FileName)" }
+            Catch { [Windows.Forms.MessageBox]::Show($_.Exception.Message,'Export failed','OK','Error') | Out-Null }
+        }
     })
     $importButton.Add_Click({
         $dialog = [Windows.Forms.OpenFileDialog]@{ Filter='New Computer Install backup (*.json)|*.json'; CheckFileExists=$true }
@@ -3979,31 +4254,36 @@ Function Show-InstallerGui {
                 If ($candidate.SchemaVersion -ne 1) { Throw 'This is not a supported New Computer Install backup.' }
                 New-Item -ItemType Directory -Path $script:BackupRoot -Force | Out-Null
                 $destination = Join-Path $script:BackupRoot ("Imported-{0}.json" -f (New-RunLogId))
-                Copy-Item -LiteralPath $dialog.FileName -Destination $destination -Force
+                Copy-Item -LiteralPath $dialog.FileName -Destination $destination -Force -ErrorAction Stop
                 $script:SelectedBackupPath=$destination; $status.Text="Imported: $destination"
             } Catch { [Windows.Forms.MessageBox]::Show($_.Exception.Message,'Import failed','OK','Error') | Out-Null }
         }
     })
     $restoreButton.Add_Click({
-        $ids=& $getSelectedIds; $source=If($script:SelectedBackupPath){$script:SelectedBackupPath}Else{Get-LatestBackup}
+        $ids=@(& $getSelectedIds); $source=If($script:SelectedBackupPath){$script:SelectedBackupPath}Else{Get-LatestBackup}
         If (!$ids -or !$source) { [Windows.Forms.MessageBox]::Show('Select options and create or import a backup first.',$script:AppName) | Out-Null; Return }
         If ([Windows.Forms.MessageBox]::Show('Restore the selected settings from this backup?',$script:AppName,'YesNo','Question') -eq 'Yes') {
             & $startGuiOperation @('-RestoreBackup',$source,'-Actions',($ids -join ','),'-NoReboot') 'Settings restore' $ids
         }
     })
     $installPrereqButton.Add_Click({
+        If ($script:ActiveChild) { Return }
         $settingsPath=New-RunOptionsFile
         & $startGuiOperation @('-Prerequisites','Install','-SettingsFile',$settingsPath,'-NoReboot') 'Prerequisite installation' @('Prerequisites')
     })
     $uninstallPrereqButton.Add_Click({
-        $message='Chocolatey will be archived to the temporary backup folder and then removed. Installed Windows applications remain. Continue?'
+        If ($script:ActiveChild) { Return }
+        $remove=@($script:RunOptions.PrerequisiteItems | Where-Object { $_ -in 'Chocolatey','PSWindowsUpdate' })
+        If (!$remove.Count) { $status.Text='Select Chocolatey or PSWindowsUpdate in Prerequisites first.'; Return }
+        $message="Uninstall $($remove -join ' and ')?"
+        If ('Chocolatey' -in $remove) { $message+=' Chocolatey will be archived first. Installed Windows applications remain.' }
         If ([Windows.Forms.MessageBox]::Show($message,$script:AppName,'YesNo','Warning') -eq 'Yes') {
             $settingsPath=New-RunOptionsFile
             & $startGuiOperation @('-Prerequisites','Uninstall','-SettingsFile',$settingsPath,'-NoReboot') 'Prerequisite removal' @('Prerequisites')
         }
     })
     $runButton.Add_Click({
-        $ids=& $getSelectedIds
+        $ids=@(& $getSelectedIds)
         If (!$ids) { [Windows.Forms.MessageBox]::Show('Select at least one option first.',$script:AppName) | Out-Null; Return }
         If ($ids -contains 'RenameComputer' -and $script:RunOptions.ComputerName -and !(Test-ComputerName -Name ([string]$script:RunOptions.ComputerName))) {
             [Windows.Forms.MessageBox]::Show('Use 1-15 letters, numbers, or hyphens for the computer name; it cannot be only numbers.',$script:AppName,'OK','Warning') | Out-Null
@@ -4032,6 +4312,9 @@ Function Show-InstallerGui {
     $form.Controls.Add($split); $form.Controls.Add($repairView); $form.Controls.Add($reportView); $form.Controls.Add($footer); $form.Controls.Add($statusRow); $form.Controls.Add($header)
     & $applyTheme
     $form.Add_Shown({
+        $versionLabel.Top = $title.Bottom + 2
+        $subtitle.Top = $versionLabel.Bottom + 3
+        $header.Height = [Math]::Max($header.Height, $subtitle.Bottom + 8)
         $split.Panel2MinSize=320
         $split.SplitterDistance=[Math]::Max(500,$split.ClientSize.Width-360)
         If ($grid.Rows.Count) { $grid.CurrentCell=$grid.Rows[0].Cells['Option']; Show-GuiCustomization -ActionId ([string]$grid.Rows[0].Cells['Id'].Value) }
@@ -4053,9 +4336,130 @@ Function Show-InstallerGui {
 ====================================================================================================================================
 ================================================================================================================================== #>
 
+$windowsVersion = Get-ItemProperty -LiteralPath 'HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion' -ErrorAction Stop
+$script:InstallationType = $windowsVersion.InstallationType
+$script:WindowsBuild = [int]$windowsVersion.CurrentBuild
 $catalog = @(Get-ActionCatalog)
 
 If ($SelfTest) {
+    & {
+        $defaults = @(Resolve-ActionSelection $catalog -Requested $null)
+        If ($defaults.Count -ne @(Get-PresetActionIds $catalog Full).Count) { Throw 'No-argument Full run changed.' }
+        Try { $null=Resolve-ActionSelection $catalog -Requested @(''); Throw 'Empty selection ran Full.' }
+        Catch { If ($_.Exception.Message -notlike '*at least one*') { Throw } }
+        $folder=[IO.Directory]::CreateDirectory((Join-Path ([IO.Path]::GetTempPath()) ('NCI-selection-'+[guid]::NewGuid().ToString('N'))))
+        $oldRoot=$script:BackupRoot
+        Try {
+            $script:BackupRoot=$folder.FullName
+            Try { $null=New-SettingsBackup Weather; Throw 'Created empty backup.' }
+            Catch { If ($_.Exception.Message -notlike '*no settings*') { Throw } }
+            $empty=New-SettingsBackup Weather -AllowPartial
+            If (Get-LatestBackup) { Throw 'Read-only run displaced the latest backup.' }
+            $path=Join-Path $folder.FullName 'empty.json'
+            $empty | ConvertTo-Json | Set-Content -LiteralPath $path
+            Try { Restore-SettingsBackup $path Weather; Throw 'Empty restore accepted.' }
+            Catch { If ($_.Exception.Message -notlike '*No supported settings*') { Throw } }
+            '[]' | Set-Content -LiteralPath $path
+            Try { $null=Import-RunOptions $path; Throw 'Settings array accepted.' }
+            Catch { If ($_.Exception.Message -notlike '*JSON object*') { Throw } }
+        } Finally { $script:BackupRoot=$oldRoot; $folder.Delete($true) }
+    }
+    & {
+        $fixture=@{ Code=0; Calls=@(); Starts=@(); Stops=@(); FailedStop=''; Registered=$false }
+        Function dism.exe { $fixture.Calls+='dism'; $global:LASTEXITCODE=$fixture.Code }
+        Function sfc.exe { $fixture.Calls+='sfc'; $global:LASTEXITCODE=0 }
+        Function ipconfig.exe { $fixture.Calls+='dns'; $global:LASTEXITCODE=$fixture.Code }
+        Function netsh.exe { $fixture.Calls+=$args[0]; $global:LASTEXITCODE=0 }
+        Function Stop-Service { Param($Name) $fixture.Stops+=$Name; If ($fixture.FailedStop -eq $Name) { Throw 'Stop failed' } }
+        Function Start-Service { Param($Name) $fixture.Starts+=$Name }
+        Function Test-Path { Param($LiteralPath) $true }
+        Function Rename-Item { Param($LiteralPath,$NewName) If ($NewName -notlike '*.bak-*') { Throw 'Cache was not retained.' }; $fixture.Calls+='rename' }
+        Function Start-Process { Param($FilePath,$ArgumentList) If ($ArgumentList -ne 'StartScan') { Throw 'Unexpected program' }; $fixture.Calls+='scan' }
+        Function Get-AppxPackage { @{InstallLocation='C:\Fixture';Version='1.0'} }
+        Function Add-AppxPackage { $fixture.Registered=$true }
+        Function Get-Command { If ($fixture.Registered) { 'winget.exe' } }
+        Function winget.exe { $fixture.Calls+=$args[1]; $global:LASTEXITCODE=$fixture.Code }
+        $repairs=@($catalog | Where-Object Category -eq Repair)
+        ForEach ($repair in $repairs) { & $repair.Command 6>$null }
+        If (($fixture.Calls -join ',') -ne 'dism,sfc,rename,rename,scan,dns,winsock,int,reset,update' -or
+            $fixture.Starts.Count -ne 4 -or ($fixture.Stops -join ',') -ne ($fixture.Starts -join ',')) { Throw 'Repair sequence failed.' }
+        $fixture.Code=5; $fixture.Calls=@(); $fixture.Starts=@(); $fixture.FailedStop='cryptsvc'
+        ForEach ($repair in $repairs) {
+            $failed=$false
+            Try { & $repair.Command 6>$null } Catch { $failed=$true }
+            If (!$failed) { Throw "Missed repair error in $($repair.Id)." }
+        }
+        If (($fixture.Calls -join ',') -ne 'dism,dns,winsock,int,reset,update' -or $fixture.Starts.Count -ne 4) { Throw 'Repair failure isolation failed.' }
+    }
+    & {
+        $fixture=@{ Started=0; Enabled=0; Power=0; Removed=0; Extensions=@(); Boot=''; Restore=0; Renamed='' }
+        Function Get-ScheduledTask { @{State='Disabled'} }
+        Function Enable-ScheduledTask { $fixture.Enabled++ }
+        Function Start-ScheduledTask { $fixture.Started++ }
+        Function Get-CimInstance { @{PCSystemType=1} }
+        Function Get-NetAdapter { [pscustomobject]@{Name='LAN'} }
+        Function Get-NetAdapterPowerManagement { 'job' }
+        Function Wait-Job { 'done' }
+        Function Receive-Job { ForEach ($name in 'LAN','virtual') { [pscustomobject]@{Name=$name;AllowComputerToTurnOffDevice='Enabled'} } }
+        Function Remove-Job { }
+        Function Set-NetAdapterPowerManagement { Param($InputObject) If ($InputObject.Name -ne 'LAN' -or $InputObject.AllowComputerToTurnOffDevice -ne 'Disabled') { Throw 'Wrong adapter.' }; $fixture.Power++ }
+        Function Get-AppxPackage { If (!$fixture.Removed) { @{PackageFullName='Widgets'} } }
+        Function Remove-AppxPackage { Param($Package) If ($Package -eq 'Widgets') { $fixture.Removed++ } }
+        Function Test-Path { $true }
+        Function New-ItemProperty { }
+        Function Set-ItemProperty { }
+        Function Set-Item { Param($LiteralPath) $fixture.Extensions+=$LiteralPath }
+        Function bcdedit { $fixture.Boot=$args[-1]; $global:LASTEXITCODE=0 }
+        Function Enable-ComputerRestore { $fixture.Restore++ }
+        Function vssadmin { If ($args[0] -ne 'Resize') { Throw 'Wrong shadow operation.' }; $global:LASTEXITCODE=0 }
+        Function Rename-Computer { Param($NewName) $fixture.Renamed=$NewName }
+        Function Read-Host { Throw 'Unexpected name prompt.' }
+        $oldName=$script:RunOptions.ComputerName
+        Try {
+            $script:RunOptions.ComputerName=If ($env:COMPUTERNAME -eq 'TEST-NCI') { 'TEST-NCI2' } Else { 'TEST-NCI' }
+            ForEach ($action in Resolve-ActionSelection $catalog 'ComponentCleanup,NetworkPower,RemoveWidgets,PhotoViewer,F8BootMenu,RestorePoints,RenameComputer') {
+                & $action.Command 6>$null
+            }
+            If ($fixture.Started -ne 1 -or $fixture.Enabled -ne 1 -or $fixture.Power -ne 1 -or $fixture.Removed -ne 1 -or
+                $fixture.Extensions.Count -ne 6 -or $fixture.Boot -ne 'Legacy' -or $fixture.Restore -ne 1 -or $fixture.Renamed -ne $script:RunOptions.ComputerName) { Throw 'Maintenance or shell action dispatch failed.' }
+        } Finally { $script:RunOptions.ComputerName=$oldName }
+    }
+    & {
+        $fixture=@{ Code=0; Progress=''; Package=$true; Policies=@{} }
+        Function Get-Command { 'winget.exe' }
+        Function winget.exe { $global:LASTEXITCODE=$fixture.Code; 'version' }
+        PreRequisites -Items WinGet 6>$null
+        $fixture.Code=1
+        Try { PreRequisites -Items WinGet 3>$null 6>$null; Throw 'WinGet error missed.' }
+        Catch { If ($_.Exception.Message -notlike '*Prerequisite setup failed*') { Throw } }
+        Function Get-ItemProperty { Param([Alias('LiteralPath')]$Path,$Name) $fixture.Policies[$Path] }
+        Function Initialize-RegistryKey { }
+        Function New-ItemProperty {
+            Param($Path,$Name,$Value)
+            If (!$fixture.Policies.ContainsKey($Path)) { $fixture.Policies[$Path]=@{} }
+            $fixture.Policies[$Path][$Name]=$Value
+        }
+        Function Get-AppxPackage { }
+        Function Get-AppxProvisionedPackage { If ($fixture.Package) { [pscustomobject]@{DisplayName='Microsoft.Copilot';PackageName='fixture'} } }
+        Function Remove-AppxProvisionedPackage { }
+        Try { Disable-WindowsAIFeatures $true $true $true $true 6>$null; Throw 'Missed remaining package.' }
+        Catch { If ($_.Exception.Message -notlike '*remain installed*') { Throw } }
+        $fixture.Package=$false
+        Disable-WindowsAIFeatures $true $true $true $true 6>$null
+        $oldOptions=$script:RunOptions
+        Try {
+            $script:RunOptions=Get-DefaultRunOptions
+            If ((Get-ActionState WindowsAI) -ne 'Applied') { Throw 'Policy readback failed.' }
+            $fixture.Policies['HKLM:\SOFTWARE\Policies\Microsoft\Edge'].DevToolsGenAiSettings=0
+            If ((Get-ActionState WindowsAI) -notlike 'Partial*') { Throw 'Missed partial AI settings.' }
+            $fixture.Policies['HKLM:\SOFTWARE\Policies\Microsoft\Windows\StorageSense']=@{AllowStorageSenseGlobal=1}
+            If ((Get-ActionState StorageSense) -notlike 'Partial*') { Throw 'Missed partial Storage Sense.' }
+            Function Get-CimInstance { @{ProductType=3} }
+            Function Remove-ItemProperty { Throw 'Removed server setting.' }
+            EnableVerboseStatus 6>$null
+            If ((Get-ActionState VerboseStatus) -ne 'Applied') { Throw 'Server verbose status failed.' }
+        } Finally { $script:RunOptions=$oldOptions }
+    }
     $expectedHash = (Get-FileHash -LiteralPath $script:InstallerPath -Algorithm SHA256 -ErrorAction Stop).Hash
     If ((Get-InstallerFingerprint) -ne $expectedHash) { Throw 'Build fingerprint mismatch.' }
     $firstLogId = New-RunLogId
@@ -4066,6 +4470,125 @@ If ($SelfTest) {
     $backupSpecs = Get-RegistryBackupSpecs
     $unknownBackupIds = @($backupSpecs.Keys | Where-Object { $_ -notin $catalog.Id })
     If ($unknownBackupIds) { Throw "Backup mappings reference unknown actions: $($unknownBackupIds -join ', ')" }
+    & {
+        $high='8c5e7fda-e8bf-4a96-9a85-a6e23a8c635c'
+        $balanced='381b4222-f694-41f0-9685-ff5bb260df2e'
+        $copy='3a33fb3c-e57c-4eec-a79b-047a8561da4f'
+        $fixture=@{ Lid=$true; Active=$balanced; Policy=$null; Ac=@{}; Plans=@($high,$balanced); FailActivation=$false }
+        $fixture.Ac[$high]=2; $fixture.Ac[$balanced]=1
+        $calls=[Collections.Generic.List[string]]::new()
+        Function Test-SystemLid { $fixture.Lid }
+        Function Get-LidPolicy { $fixture.Policy }
+        Function powercfg.exe {
+            $global:LASTEXITCODE=0
+            switch ($args[0]) {
+                '/list' { $fixture.Plans }
+                '/getactivescheme' { $fixture.Active }
+                '/duplicatescheme' { $fixture.Plans+= $args[2]; $fixture.Ac[$args[2]]=$fixture.Ac[$args[1]] }
+                '/setactive' { $calls.Add("activate $($args[1])"); If ($fixture.FailActivation) { $global:LASTEXITCODE=1 } Else { $fixture.Active=$args[1] } }
+                '/qh' { "AC: 0x{0:X8}" -f $fixture.Ac[$args[1]]; 'DC: 0x00000003' }
+                '/setacvalueindex' {
+                    If ($args[2] -ne 'SUB_BUTTONS' -or $args[3] -ne 'LIDACTION') { Throw 'Unexpected setting.' }
+                    $calls.Add("AC $($args[1]) $($args[4])"); $fixture.Ac[$args[1]]=[int]$args[4]
+                }
+                Default { Throw "Unexpected powercfg operation [$args]." }
+            }
+        }
+        $oldRoot=$script:BackupRoot
+        $oldPlan=$script:RunOptions.PowerPlan
+        $folder=[IO.Directory]::CreateDirectory((Join-Path ([IO.Path]::GetTempPath()) ('NCI-lid-'+[guid]::NewGuid().ToString('N'))))
+        Try {
+            $script:BackupRoot=$folder.FullName; $script:RunOptions.PowerPlan='HighPerformance'
+            $backup=New-SettingsBackup -ActionIds PowerPlan 6>$null
+            $action=$catalog | Where-Object Id -eq PowerPlan
+            & $action.Command $backup 6>$null
+            If (($calls -join ',') -ne "activate $high,AC $high 0,activate $high" -or (Get-ActionState PowerPlan) -ne 'Applied') { Throw 'Power plan activation / AC lid sequence failed.' }
+            $file=Get-LatestBackup
+            Restore-SettingsBackup -Path $file -ActionIds PowerPlan 6>$null
+            If ($fixture.Active -ne $balanced -or $fixture.Ac[$high] -ne 2) { Throw 'Power plan and plugged-in lid restore failed.' }
+            $backup.Special=@(@{ActionId='PowerPlan';Type='PowerScheme';Value=$high})
+            $backup | ConvertTo-Json -Depth 8 | Set-Content -LiteralPath $file -Encoding UTF8
+            Restore-SettingsBackup -Path $file -ActionIds PowerPlan 6>$null
+            If ($fixture.Active -ne $high) { Throw 'Legacy power plan restore failed.' }
+            $fixture.Lid=$false; $calls.Clear()
+            Set-PowerPlan Balanced 6>$null
+            If (($calls -join ',') -ne "activate $balanced") { Throw 'Lidless power plan test failed.' }
+            $fixture.Lid=$true; $fixture.Plans=@($balanced); $calls.Clear()
+            Set-PowerPlan HighPerformance 6>$null
+            Set-PowerPlan HighPerformance 6>$null
+            If (($calls -join ',') -ne "activate $copy,AC $copy 0,activate $copy,activate $copy") { Throw 'Duplicate High Performance plan targeting failed.' }
+            $fixture.Policy=1; $calls.Clear()
+            $blocked=$false; Try { Set-PowerPlan Balanced 6>$null } Catch { $blocked=$_.Exception.Message -like '*policy requires*' }
+            If (!$blocked -or ($calls -join ',') -ne "activate $balanced") { Throw 'Lid policy was not respected.' }
+            $fixture.Policy=$null; $fixture.FailActivation=$true; $calls.Clear()
+            $blocked=$false; Try { Set-PowerPlan Balanced 6>$null } Catch { $blocked=$true }
+            If (!$blocked -or ($calls -join ',') -ne "activate $balanced") { Throw 'Lid setting attempted after failed activation.' }
+        } Finally { $script:BackupRoot=$oldRoot; $script:RunOptions.PowerPlan=$oldPlan; $folder.Delete($true) }
+    }
+    & {
+        $folder=[IO.Directory]::CreateDirectory((Join-Path ([IO.Path]::GetTempPath()) ('NCI-menu-'+[guid]::NewGuid().ToString('N'))))
+        $oldRoot=$script:BackupRoot
+        $oldBuild=$script:WindowsBuild
+        $oldType=$script:InstallationType
+        $fixture=@{ Restarts=0; Writes=0; Ignore=$false }
+        $store=@{}
+        Function Restart-CurrentExplorer { $fixture.Restarts++ }
+        Function New-DailyRestorePoint { }
+        Function Get-MenuSettings {
+            ForEach ($path in $script:MenuKeys) {
+                [pscustomobject]@{ ActionId='ClassicContextMenu'; Type='ContextMenu'; Path=$path; Exists=$store.ContainsKey($path); Value=$store[$path] }
+            }
+        }
+        Function Set-MenuSetting {
+            Param($entry)
+            $fixture.Writes++
+            If ($fixture.Ignore) { Return }
+            If ($entry.Exists) { $store[$entry.Path]=$entry.Value } Else { $store.Remove($entry.Path) }
+        }
+        Try {
+            $script:BackupRoot=$folder.FullName
+            $script:InstallationType='Client'
+            $script:WindowsBuild=19045
+            If (@(Get-ActionCatalog | Where-Object { $_.Id -in 'ClassicContextMenu','RemoveWidgets' -and $_.SkipReason }).Count -ne 2) { Throw 'Windows 10 applicability failed.' }
+            $script:WindowsBuild=26300
+            $actions=@(Resolve-ActionSelection (Get-ActionCatalog) 'ClassicContextMenu,RefreshExplorer' Custom)
+            If ((Get-ActionState ClassicContextMenu) -ne 'Not applied') { Throw 'Missing menu keys detected as configured.' }
+            $store[$script:MenuKeys[0]]=''
+            If ((Get-ActionState ClassicContextMenu) -ne 'Partial (1/2)') { Throw 'Single menu key was not detected.' }
+            If ((Invoke-InstallerActions $actions 6>$null) -or $fixture.Restarts -ne 1 -or $fixture.Writes -ne 1) { Throw 'Menu repair or Explorer restart count failed.' }
+            $file=Get-LatestBackup
+            RevertContextMenuW11 6>$null
+            If ($fixture.Restarts -ne 2 -or $fixture.Writes -ne 1) { Throw 'Standalone menu retry failed.' }
+            Restore-SettingsBackup $file ClassicContextMenu 6>$null
+            If ($store.Count -ne 1 -or $store[$script:MenuKeys[0]] -ne '') { Throw 'Menu backup round trip failed.' }
+            $fixture.Ignore=$true
+            Try { RevertContextMenuW11; Throw 'Missed failed menu write.' }
+            Catch { If ($_.Exception.Message -notlike '*verification failed*') { Throw } }
+            $store[$script:MenuKeys[0]]='custom'
+            Try { RevertContextMenuW11; Throw 'Overwrote existing registration.' }
+            Catch { If ($_.Exception.Message -notlike '*custom context menu*') { Throw } }
+            '{"RemoveCopilotPackages":"false"}' | Set-Content -LiteralPath $file
+            Try { $null=Import-RunOptions $file; Throw 'Quoted false was accepted.' }
+            Catch { If ($_.Exception.Message -notlike '*JSON boolean*') { Throw } }
+        } Finally {
+            $script:BackupRoot=$oldRoot
+            $script:WindowsBuild=$oldBuild
+            $script:InstallationType=$oldType
+            $folder.Delete($true)
+        }
+    }
+    & {
+        $folder=[IO.Directory]::CreateDirectory((Join-Path ([IO.Path]::GetTempPath()) ('NCI-partial-'+[guid]::NewGuid().ToString('N'))))
+        $oldRoot=$script:BackupRoot
+        Try {
+            $script:BackupRoot=$folder.FullName
+            Function Get-Item { Param($LiteralPath,$ErrorAction) If ($LiteralPath -like '*CloudContent') { Throw 'Access denied' } }
+            $partial=New-SettingsBackup -ActionIds StoreAutoDownload,LongPaths -AllowPartial 3>$null 6>$null
+            If ($partial.Registry.Count -ne 1 -or $partial.Registry[0].ActionId -ne 'LongPaths') { Throw 'Partial registry backup leaked a failed action.' }
+            Try { Restore-SettingsBackup (Get-LatestBackup) StoreAutoDownload; Throw 'Empty restore reported success.' }
+            Catch { If ($_.Exception.Message -notlike '*none of the selected*') { Throw } }
+        } Finally { $script:BackupRoot=$oldRoot; $folder.Delete($true) }
+    }
     $specialBackupIds = @('TimeZone','PowerPlan','RenameComputer','ClassicContextMenu','DefaultApps','DNS')
     $missingBackups = @($catalog | Where-Object { $_.Reversible -and $_.Id -notin $backupSpecs.Keys -and $_.Id -notin $specialBackupIds })
     If ($missingBackups) { Throw "Reversible actions missing backup mappings: $($missingBackups.Id -join ', ')" }
@@ -4102,6 +4625,9 @@ If ($SelfTest) {
             $state = Get-ActionState $action.Id
             If ($state -notin @('Applied','Check on run')) { Throw "Unexpected state after $($action.Id): $state" }
         }
+        Function Get-AppxPackage { Param([switch]$AllUsers,$ErrorAction) Throw 'Package inventory failed.' }
+        Try { Disable-WindowsAIFeatures $false $false $false $true 6>$null; Throw 'Inventory failure ignored.' }
+        Catch { If ($_.Exception.Message -ne 'Package inventory failed.') { Throw } }
         $policy = 'HKLM:\SOFTWARE\Policies\Microsoft\Windows\System'
         $values[$policy] = @{ HiberbootEnabled=1 }
         Try { DisableFastStartup 6>$null; Throw 'Expected Fast Startup policy conflict.' }
@@ -4116,18 +4642,52 @@ If ($SelfTest) {
             $values[$chrome.Path].update_url -ne $chrome.Url) { Throw 'Selective removable extension registration failed.' }
     }
     & {
-        $adapters = @(@{ Status='Up'; InterfaceIndex=1 },@{ Status='Up'; InterfaceIndex=2 })
-        Function Get-NetAdapter { $adapters }
-        Function Get-DnsClientServerAddress { Param($InterfaceIndex,$AddressFamily,$ErrorAction)
-            If ($InterfaceIndex -eq 1) { @{ ServerAddresses=@('1.1.1.1','1.0.0.1') } } Else { @{ ServerAddresses=@('8.8.8.8') } }
-        }
         $previous = $script:RunOptions.DnsProvider
+        $oldRoot = $script:BackupRoot
+        $temp = [IO.Directory]::CreateDirectory((Join-Path ([IO.Path]::GetTempPath()) ('NCI-DNS-'+[guid]::NewGuid().ToString('N'))))
+        $nics = @(1..6 | ForEach-Object { [pscustomobject]@{ Status='Up'; Name="NIC$_"; InterfaceIndex=$_; InterfaceGuid=[guid]::NewGuid() } })
+        $rows = @(foreach ($i in 1,2,3,4,5) {
+            [pscustomobject]@{ InterfaceIndex=$i; AddressFamily=2; ServerAddresses=$(If ($i -eq 1) { '10.1.0.1' }) }
+            [pscustomobject]@{ InterfaceIndex=$i; AddressFamily=23; ServerAddresses=$(If ($i -eq 2) { 'fd00::53' }) }
+        })
+        $writes=[Collections.Generic.List[int]]::new()
+        $fixture=@{ Policy=''; Flushes=0 }
+        Function Get-NetAdapter { Param([switch]$IncludeHidden,$ErrorAction) $nics }
+        Function Get-DnsClientServerAddress { Param($InterfaceIndex,$AddressFamily,$ErrorAction)
+            If (!$InterfaceIndex) { Return $rows }
+            $af=If ($AddressFamily -eq 'IPv4') { 2 } Else { 23 }
+            $rows | Where-Object { $_.InterfaceIndex -eq $InterfaceIndex -and $_.AddressFamily -eq $af }
+        }
+        Function Get-ItemProperty { Param($LiteralPath,$ErrorAction)
+            If ($LiteralPath -like '*\Policies\*\DNSClient') { Return @{NameServer=$fixture.Policy} }
+            If ($LiteralPath -like ('*\Tcpip6\Parameters\Interfaces\'+$nics[2].InterfaceGuid.ToString('B'))) { Return @{NameServer='fd00::99'} }
+        }
+        Function Set-DnsClientServerAddress { Param($InputObject,$ServerAddresses,[switch]$ResetServerAddresses,$ErrorAction)
+            $writes.Add($InputObject.InterfaceIndex); $InputObject.ServerAddresses=$ServerAddresses
+        }
+        Function Clear-DnsClientCache { $fixture.Flushes++ }
         Try {
-            $script:RunOptions.DnsProvider = 'Cloudflare'
-            If ((Get-ActionState DNS) -ne 'Partial (1/2 adapters)') { Throw 'Mixed DNS configuration was misreported.' }
-            $adapters = @()
-            If ((Get-ActionState DNS) -notlike 'Unavailable*') { Throw 'Disconnected DNS was misreported.' }
-        } Finally { $script:RunOptions.DnsProvider = $previous }
+            $script:BackupRoot=$temp.FullName
+            $script:RunOptions.DnsProvider='Dynamic'
+            $action = $catalog | Where-Object Id -eq DNS
+            $backup=New-SettingsBackup -ActionIds DNS -AllowPartial 6>$null
+            & $action.Command $backup 6>$null
+            If ($writes.Count -or $fixture.Flushes -or $backup.Special.Count) { Throw 'Default DNS setup changed settings.' }
+            $script:RunOptions.DnsProvider='Cloudflare'
+            $backup=New-SettingsBackup -ActionIds DNS -AllowPartial 6>$null
+            If (($backup.Special.InterfaceIndex -join ',') -ne '4,5' -or (Get-ActionState DNS) -ne 'Needs setup (2 empty)') { Throw 'Incorrect empty DNS adapter selection.' }
+            # DNS appeared on interface 5 after backup; preserve it too.
+            $rows[8].ServerAddresses=@('10.5.0.53')
+            $fixture.Policy='10.0.0.53'
+            & $action.Command $backup 6>$null
+            If ($writes.Count) { Throw 'Policy-managed DNS was overwritten.' }
+            $fixture.Policy=''
+            & $action.Command $backup 6>$null
+            & $action.Command $backup 6>$null
+            If (($writes -join ',') -ne '4' -or $fixture.Flushes -ne 1 -or (Get-ActionState DNS) -ne 'Ready (existing DNS preserved)') { Throw 'DNS preservation, verification, or repeat-run check failed.' }
+            Restore-SettingsBackup -Path (Get-LatestBackup) -ActionIds DNS 6>$null
+            If ($rows[6].ServerAddresses) { Throw 'DNS backup did not restore automatic configuration.' }
+        } Finally { $script:BackupRoot=$oldRoot; $script:RunOptions.DnsProvider=$previous; $temp.Delete($true) }
     }
     & {
         $folder = [IO.Directory]::CreateDirectory((Join-Path ([IO.Path]::GetTempPath()) ("NCI-report-test-" + [guid]::NewGuid().ToString('N'))))
@@ -4628,22 +5188,109 @@ downloadInformation[0].files[2].url = 'https://download.windowsupdate.com/test.c
         Install-OemSoftware 6>$null
     }
     & {
-        $fixture = @{ Repaired=$false; CatalogCalls=0; OemFails=$true; NeedsRestart=$false }
-        Function GetDriverHealth { If (!$fixture.Repaired) { $raid } }
+        $previousType = $script:InstallationType
+        $fixture = @{ Devices=@($raid); Repairs='Catalog' }
+        $calls = [Collections.Generic.List[string]]::new()
+        Function GetDriverHealth { $fixture.Devices }
         Function Out-Host { process {} }
-        Function pnputil.exe { $global:LASTEXITCODE=0 }
+        Function pnputil.exe { $calls.Add([string]$args[0]); $global:LASTEXITCODE=0 }
+        Function Enable-PnpDevice { Throw 'Unexpected storage enable.' }
         Function InstallMissingDrivers { Return $false }
         Function Invoke-LenovoServerDriverRepair {
-            If ($fixture.OemFails) { Throw 'Lenovo unavailable.' }
-            $fixture.Repaired=$true
-            Return $fixture.NeedsRestart
+            $calls.Add('Lenovo')
+            If ($fixture.Repairs -eq 'Lenovo') { $fixture.Devices=@() }
+            Else { Throw 'Lenovo unavailable.' }
+            Return $false
         }
-        Function Invoke-DriverCatalogRepair { $fixture.CatalogCalls++; $fixture.Repaired=$true; Return $false }
-        PnPDevices *> $null
-        If (!$fixture.Repaired -or $fixture.CatalogCalls -ne 1) { Throw 'Server Catalog fallback failed.' }
-        $fixture.Repaired=$false; $fixture.OemFails=$false
-        PnPDevices *> $null
-        If (!$fixture.Repaired -or $fixture.CatalogCalls -ne 1) { Throw 'OEM repair was not verified before Catalog discovery.' }
+        Function Invoke-DriverCatalogRepair {
+            $calls.Add('Catalog')
+            If ($fixture.Repairs -eq 'Catalog') { $fixture.Devices=@() }
+            Return $false
+        }
+        Try {
+            $script:InstallationType='Server'
+            PnPDevices *> $null
+            If (($calls -join ',') -ne '/scan-devices,Catalog') { Throw 'Isolated PCI device did not take the Catalog shortcut.' }
+            $calls.Clear(); $fixture.Devices=@($raid); $fixture.Repairs='Lenovo'
+            PnPDevices *> $null
+            If (($calls -join ',') -ne '/scan-devices,Catalog,Lenovo') { Throw 'An unresolved PCI device lost its Lenovo fallback.' }
+            $second = [pscustomobject]@{ InstanceId='ACPI\FIXTURE'; ErrorCode=28 }
+            $calls.Clear(); $fixture.Devices=@($raid,$second); $fixture.Repairs='Catalog'
+            PnPDevices *> $null
+            If (($calls -join ',') -ne '/scan-devices,Lenovo,Catalog') { Throw 'Multi-device OEM/Catalog order failed.' }
+            $calls.Clear(); $fixture.Devices=@([pscustomobject]@{InstanceId='PCI\TEST';CompatibleIds=@('PCI\CC_0104');HardwareIds=@();ErrorCode=43})
+            PnPDevices *> $null
+            If ('/restart-device' -in $calls) { Throw 'Server storage controller was forcibly restarted.' }
+            $script:InstallationType='Client'
+            $calls.Clear(); $fixture.Devices=@($raid,$second)
+            PnPDevices *> $null
+            If ('Lenovo' -in $calls) { Throw 'Workstation attempted server-only driver repair.' }
+        } Finally { $script:InstallationType=$previousType }
+    }
+    & {
+        $previousType=$script:InstallationType
+        $backupIds=[Collections.Generic.List[string]]::new()
+        $messages=[Collections.Generic.List[string]]::new()
+        Function Write-Host { Param($Object,$ForegroundColor) $messages.Add([string]$Object) }
+        Function New-SettingsBackup { Param($ActionIds,[switch]$AllowPartial) foreach ($id in $ActionIds) { $backupIds.Add($id) }; @{ Actions=$ActionIds } }
+        Function New-DailyRestorePoint { Throw 'Unexpected restore point on a server.' }
+        Try {
+            $script:InstallationType='Server Core'
+            $testCatalog=@(Get-ActionCatalog)
+            foreach ($id in 'RestorePoints','ClassicContextMenu','RemoveWidgets','OemSoftware','RefreshExplorer') {
+                $item=$testCatalog | Where-Object Id -eq $id
+                If (!$item.SkipReason -or (Get-ActionState $id $item.SkipReason) -ne $item.SkipReason) { Throw "Missing server applicability for $id." }
+            }
+            $unsupported=$testCatalog | Where-Object Id -eq RestorePoints
+            $noop=New-InstallerAction 'Diagnostics' 'Fixture' 'Timing fixture' '' $false { }
+            $result=Invoke-InstallerActions @($unsupported,$noop)
+            If ($result -ne 0 -or ($backupIds -join ',') -ne 'Fixture' -or !($messages -match '1 completed, 1 skipped, 0 failed') -or
+                !($messages -match '^\d\d:\d\d:\d\d\.\d{3}  Timing fixture  Completed$')) { Throw 'Server skip, timing, or exit reporting failed.' }
+            $script:InstallationType='Server'
+            If ((Get-ActionCatalog | Where-Object Id -eq 'RefreshExplorer').SkipReason) { Throw 'Desktop Experience shell action was lost.' }
+            $script:InstallationType='Client'
+            If ((Get-ActionCatalog | Where-Object Id -eq 'RestorePoints').SkipReason) { Throw 'Client System Restore was skipped.' }
+        } Finally { $script:InstallationType=$previousType }
+        $messages.Clear()
+        'Scanning... [  0%][>    ]','Scanning... [ 66%][==>  ]','[59s]Scanning finished. [100%][====>]',
+            'Certificate verification failed' | Write-LenovoScanOutput
+        If ($messages.Count -ne 2 -or $messages[0] -notlike '*reached 100%*' -or $messages[1] -ne 'Certificate verification failed') { Throw 'OneCLI scan filtering lost a diagnostic or emitted progress frames.' }
+    }
+    & {
+        $temp=[IO.Directory]::CreateDirectory((Join-Path ([IO.Path]::GetTempPath()) ('NCI-storage-'+[guid]::NewGuid().ToString('N'))))
+        $previousRoot=$script:ApplicationRoot
+        $previousType=$script:InstallationType
+        $previousSource=$script:RunOptions.DriverSource
+        $calls=[Collections.Generic.List[string]]::new()
+        $controller=[pscustomobject]@{ ErrorCode=28; Device='Storage controller'; InstanceId='PCI\VEN_1000&DEV_0016&SUBSYS_1FCB1028&REV_01\TEST'; HardwareIds=@(); CompatibleIds=@('PCI\CC_0104') }
+        Function GetDriverHealth { If ('right.inf' -notin $calls) { $controller } }
+        Function Get-AuthenticodeSignature { Param($LiteralPath) @{Status='Valid';SignerCertificate=@{Subject='CN=Microsoft Windows Hardware Compatibility Publisher'}} }
+        Function Out-Host { process {} }
+        Function pnputil.exe {
+            If ($args[0] -eq '/add-driver') { $calls.Add([IO.Path]::GetFileName($args[1])) }
+            $global:LASTEXITCODE=0
+        }
+        Function InstallMissingDrivers { Throw 'Unexpected Windows Update request after local repair.' }
+        Function Invoke-DriverCatalogRepair { Throw 'Unexpected Catalog request during local driver self-test.' }
+        Function Invoke-LenovoServerDriverRepair { Throw 'Unexpected Lenovo request during local driver self-test.' }
+        Try {
+            $script:ApplicationRoot=$temp.FullName; $script:InstallationType='Server'; $script:RunOptions.DriverSource=''
+            $dir=[IO.Directory]::CreateDirectory((Join-Path $temp.FullName 'Drivers\Storage')).FullName
+            $id='PCI\VEN_1000&DEV_0016&SUBSYS_1FCB1028'
+            Set-Content -LiteralPath (Join-Path $dir test.cat) -Value 'fixture'
+            ForEach ($candidate in @(
+                @('right','SCSIAdapter',$id,'test.cat'),@('other','SCSIAdapter','PCI\VEN_9005&DEV_028F','test.cat'),
+                @('classonly','SCSIAdapter','PCI\CC_0104','test.cat'),@('firmware','Firmware',$id,'test.cat'),
+                @('network','Net',$id,'test.cat'),@('unsigned','HDC',$id,'missing.cat'))) {
+                $leaf=$candidate[0]+'.inf'
+                Set-Content -LiteralPath (Join-Path $dir $leaf) -Value @('[Version]',"Class=$($candidate[1])","CatalogFile=$($candidate[3])",'[Models.NTamd64]',"%Test%=Install,$($candidate[2])")
+            }
+            PnPDevices *> $null
+            If (($calls -join ',') -ne 'right.inf') { Throw 'Local OEM storage driver match or exclusion failed.' }
+        } Finally {
+            $script:ApplicationRoot=$previousRoot; $script:InstallationType=$previousType; $script:RunOptions.DriverSource=$previousSource
+            $temp.Delete($true)
+        }
     }
     If ((Test-DriverCatalogProduct 'Windows 11 Client, version 25H2 and later' 'Windows 11' '24H2') -or
         !(Test-DriverCatalogProduct 'Windows 11 Client, version 24H2 and later' 'Windows 11' '25H2')) {
@@ -4664,7 +5311,7 @@ downloadInformation[0].files[2].url = 'https://download.windowsupdate.com/test.c
 }
 
 If ($ListActions) {
-    $catalog | Select-Object Id,Category,Name,Description,Reversible,@{n='CurrentState';e={Get-ActionState -ActionId $_.Id}} | Format-Table -AutoSize -Wrap
+    $catalog | Select-Object Id,@{n='CurrentState';e={Get-ActionState -ActionId $_.Id -SkipReason $_.SkipReason}},Category,Name,Reversible,Description | Format-Table -AutoSize -Wrap
     Return
 }
 
@@ -4708,12 +5355,19 @@ Try {
     } Else {
         $selectedActions = @(Resolve-ActionSelection -Catalog $catalog -Requested $Actions -PresetName $Preset)
         If ($RestoreBackup) {
-            Restore-SettingsBackup -Path $RestoreBackup -ActionIds @($selectedActions.Id)
+            $restoreIds = @($selectedActions | Where-Object { !$_.SkipReason } | ForEach-Object Id)
+            If (!$restoreIds.Count) { Throw 'None of the selected restore actions apply to this PC.' }
+            Restore-SettingsBackup -Path $RestoreBackup -ActionIds $restoreIds
         } ElseIf ($BackupOnly) {
-            $null = New-SettingsBackup -ActionIds @($selectedActions.Id)
+            $ids = @(ForEach ($action in $selectedActions) {
+                If ($action.SkipReason) { Write-Host "Skipping backup for [$($action.Name)]: $($action.SkipReason)." }
+                Else { $action.Id }
+            })
+            If (!$ids.Count) { Throw 'None of the selected backup actions apply to this PC.' }
+            $null = New-SettingsBackup -ActionIds $ids
         } Else {
             If ((Invoke-InstallerActions -SelectedActions $selectedActions) -gt 0) { $resultCode = 1 }
-            $offerReboot = $true
+            $offerReboot = @($selectedActions | Where-Object { !$_.SkipReason -and $_.Category -ne 'Diagnostics' -and $_.Id -ne 'Weather' }).Count -gt 0
         }
     }
 } Catch {
@@ -4725,7 +5379,8 @@ Try {
         Try {
             $resolvedSettings = [IO.Path]::GetFullPath($SettingsFile)
             $temporaryRoot = [IO.Path]::GetFullPath($script:RunOptionsRoot).TrimEnd('\') + '\'
-            If ($resolvedSettings.StartsWith($temporaryRoot,[StringComparison]::OrdinalIgnoreCase)) {
+            If ([IO.Path]::GetDirectoryName($resolvedSettings) -eq $temporaryRoot.TrimEnd('\') -and
+                [IO.Path]::GetFileName($resolvedSettings) -match '^RunOptions-\d{4}-\d\d-\d\d_\d\d\.\d\d\.\d\d-[a-f0-9]{8}\.json$') {
                 Remove-Item -LiteralPath $resolvedSettings -Force -ErrorAction SilentlyContinue
             }
         } Catch { }
